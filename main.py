@@ -65,7 +65,7 @@ ADMIN_IDS = frozenset(
 # Канал закрыли от накрутки — проверка по ID, кнопка по invite.
 _AMSTER_CHANNEL_ID = "-1001200332719"
 _DEFAULT_MANDATORY = _AMSTER_CHANNEL_ID
-_REMOVED_CHANNELS = frozenset({"@dfgames2", "@amstercloud", "@amstercheats"})
+_REMOVED_CHANNELS = frozenset({"@dfgames2", "@amstercheats"})
 
 
 def _parse_channel_list(raw: str) -> list[str]:
