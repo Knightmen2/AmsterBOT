@@ -1,18 +1,21 @@
-"""Telegram-бот: файл по ссылке после проверки подписки.
+"""AmsterBOT — выдача файлов после проверки подписки на каналы.
 
-Локально:
-    pip install -r requirements.txt
-    python main.py
+Техдок и обслуживание: TECH.md (рядом с этим файлом).
+Бэкап старой версии: папка «амстерчит бот бэкап» в Downloads.
 
-Render (Web Service):
-    Build: pip install -r requirements.txt
-    Start: python -u main.py
-    Env: BOT_TOKEN, ADMIN_IDS, MANDATORY_CHANNELS,
-         TURSO_DATABASE_URL, TURSO_AUTH_TOKEN (чтобы база не пропадала на Render)
-    Бесплатный тариф засыпает ~15 минут без HTTP — пингуйте URL (UptimeRobot).
+Кратко по механикам:
+  • Обязательный канал AmsterCheats задан ID (_AMSTER_CHANNEL_ID) + invite.
+  • Доп. каналы в таблице channels; у субадмин-файлов — file_channels.
+  • Задание «набрать N подписчиков»: subscriber_goal + invite «amster bot»
+    БЕЗ member_limit (лимит считает бот, не Telegram-ссылка).
+  • Прогресс: channel_joins + прирост get_chat_member_count к members_baseline.
+  • Цель достигнута → purge_channel_everywhere (БД + revoke invite).
+  • Админка /admin — одно редактируемое сообщение + inline-кнопки.
+  • /get <file_hash> — статистика и готовая ссылка на файл.
 
-Бот должен быть администратором обязательного канала и каждого канала из админки,
-иначе get_chat_member недоступен.
+Запуск локально: pip install -r requirements.txt && python main.py
+Прод: Bothost ← GitHub Knightmen2/AmsterBOT, БД Turso (TURSO_* env).
+Бот должен быть админом каналов (для заданий — право «пригласительные ссылки»).
 """
 
 from __future__ import annotations
@@ -62,9 +65,11 @@ ADMIN_IDS = frozenset(
     for part in os.getenv("ADMIN_IDS", os.getenv("ADMIN_ID", _DEFAULT_ADMINS)).split(",")
     if part.strip().lstrip("-").isdigit()
 )
-# Канал закрыли от накрутки — проверка по ID, кнопка по invite.
+# Обязательный AmsterCheats: проверка подписки по ID (канал может быть закрыт).
+# Кнопка пользователю — отдельный invite (_CORRECT_AMSTER_INVITE ниже).
 _AMSTER_CHANNEL_ID = "-1001200332719"
 _DEFAULT_MANDATORY = _AMSTER_CHANNEL_ID
+# Юзернеймы, которые нельзя снова добавить как «доп. канал» (обязательный — по ID).
 _REMOVED_CHANNELS = frozenset({"@dfgames2", "@amstercheats"})
 
 
@@ -481,9 +486,11 @@ async def init_db() -> None:
             "ALTER TABLE files ADD COLUMN caption_html TEXT",
             "ALTER TABLE channels ADD COLUMN subscriber_goal INTEGER",
             "ALTER TABLE channels ADD COLUMN joined_count INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE channels ADD COLUMN members_baseline INTEGER",
             "ALTER TABLE file_channels ADD COLUMN subscriber_goal INTEGER",
             "ALTER TABLE file_channels ADD COLUMN joined_count INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE file_channels ADD COLUMN invite_url TEXT",
+            "ALTER TABLE file_channels ADD COLUMN members_baseline INTEGER",
         ):
             try:
                 await db.execute(col_sql)
@@ -573,8 +580,57 @@ async def init_db() -> None:
             await db.commit()
         # Каждый старт: вычистить techno-smart и зафиксировать ссылку заказчика.
         await repair_channel_invites(db)
+        # Пометим, что invite с member_limit нужно пересоздать после старта бота
+        # (см. refresh_goal_invites_unlimited в main).
     finally:
         await db.close()
+
+
+async def refresh_goal_invites_unlimited(bot: Bot) -> int:
+    """Пересоздаёт invite БЕЗ member_limit для доп. каналов (чинит сгоревшие ссылки)."""
+    fixed = 0
+    rows = await list_channels()
+    for row in rows:
+        channel_id = str(row["channel_id"])
+        if channel_id.lower() in MANDATORY_LOOKUP:
+            continue
+        old = _row_get(row, "invite_url")
+        created, err = await create_amster_invite(bot, channel_id)
+        if created is None:
+            logger.warning("Не пересоздал invite для %s: %s", channel_id, err)
+            continue
+        if old and str(old) != created:
+            await revoke_channel_invite(bot, channel_id, str(old))
+        await set_invite_url(channel_id, created)
+        db = await db_conn()
+        try:
+            await db.execute(
+                "UPDATE channels SET invite_url = ? WHERE lower(channel_id) = ?",
+                (created, channel_id.lower()),
+            )
+            await db.execute(
+                "UPDATE file_channels SET invite_url = ? WHERE lower(channel_id) = ?",
+                (created, channel_id.lower()),
+            )
+            if _row_get(row, "members_baseline") is None:
+                baseline = await get_chat_member_count_safe(bot, channel_id)
+                if baseline is not None:
+                    await db.execute(
+                        "UPDATE channels SET members_baseline = ? WHERE lower(channel_id) = ?",
+                        (baseline, channel_id.lower()),
+                    )
+                    await db.execute(
+                        """
+                        UPDATE file_channels SET members_baseline = ?
+                        WHERE lower(channel_id) = ? AND members_baseline IS NULL
+                        """,
+                        (baseline, channel_id.lower()),
+                    )
+            await db.commit()
+        finally:
+            await db.close()
+        fixed += 1
+    return fixed
 
 
 async def repair_channel_invites(db=None) -> str:
@@ -738,7 +794,8 @@ async def list_channels() -> list[sqlite3.Row]:
     try:
         cursor = await db.execute(
             """
-            SELECT id, channel_id, invite_url, subscriber_goal, joined_count
+            SELECT id, channel_id, invite_url, subscriber_goal, joined_count,
+                   members_baseline
             FROM channels ORDER BY id
             """
         )
@@ -900,13 +957,17 @@ async def bot_can_invite(bot: Bot, channel: str) -> tuple[bool, str]:
 
 
 async def create_amster_invite(bot: Bot, channel: str) -> tuple[str | None, str]:
+    """Создаёт invite без member_limit — лимит задания считает бот, а не Telegram-ссылка."""
     ok, reason = await bot_can_invite(bot, channel)
     if not ok:
         return None, reason
     try:
+        # Важно: member_limit НЕ задаём. Иначе ссылка «сгорает» раньше цели задания.
+        # Нельзя потом edit_chat_invite_link только ради счётчика — Telegram портит лимит.
         created = await bot.create_chat_invite_link(
             chat_id=chat_target(channel),
             name="amster bot",
+            creates_join_request=False,
         )
     except Exception as exc:
         return None, f"Не удалось создать invite в {channel}: {exc}"
@@ -914,29 +975,109 @@ async def create_amster_invite(bot: Bot, channel: str) -> tuple[str | None, str]
     return url, "ok"
 
 
-async def sync_invite_member_count(bot: Bot, channel: str, invite_url: str | None) -> int | None:
-    if not invite_url:
-        return None
+async def get_chat_member_count_safe(bot: Bot, channel: str) -> int | None:
     try:
-        edited = await bot.edit_chat_invite_link(
-            chat_id=chat_target(channel),
-            invite_link=invite_url,
-            name="amster bot",
-        )
-        count = getattr(edited, "member_count", None)
-        if count is None:
-            return None
-        return int(count)
-    except Exception:
+        return int(await bot.get_chat_member_count(chat_id=chat_target(channel)))
+    except Exception as exc:
+        logger.warning("get_chat_member_count %s: %s", channel, exc)
         return None
 
 
-async def refresh_channel_joined(bot: Bot | None, channel_id: str, invite_url: str | None = None) -> int:
+async def clear_channel_invite_storage(channel_id: str) -> None:
+    key = (channel_id or "").strip().lower()
+    if not key:
+        return
+    BUTTON_LINKS.pop(key, None)
+    meta_key = _invite_meta_key(channel_id)
+    db = await db_conn()
+    try:
+        await db.execute("DELETE FROM meta WHERE key = ?", (meta_key,))
+        await db.commit()
+    finally:
+        await db.close()
+
+
+async def revoke_channel_invite(bot: Bot | None, channel_id: str, invite_url: str | None) -> None:
+    if bot is None or not invite_url:
+        return
+    try:
+        await bot.revoke_chat_invite_link(
+            chat_id=chat_target(channel_id),
+            invite_link=invite_url,
+        )
+    except Exception as exc:
+        logger.warning("revoke invite %s: %s", channel_id, exc)
+
+
+async def purge_channel_everywhere(
+    bot: Bot | None,
+    channel_id: str,
+    *,
+    invite_url: str | None = None,
+) -> None:
+    """Убрать канал из глобального списка, file_channels, meta и отозвать invite."""
+    invite = invite_url
+    if invite is None:
+        invite = await get_invite_url(channel_id)
+    await revoke_channel_invite(bot, channel_id, invite)
+    await clear_channel_invite_storage(channel_id)
+    db = await db_conn()
+    try:
+        await db.execute(
+            "DELETE FROM channels WHERE lower(channel_id) = ?",
+            (channel_id.lower(),),
+        )
+        await db.execute(
+            "DELETE FROM file_channels WHERE lower(channel_id) = ?",
+            (channel_id.lower(),),
+        )
+        await db.commit()
+    finally:
+        await db.close()
+
+
+async def refresh_channel_joined(
+    bot: Bot | None,
+    channel_id: str,
+    invite_url: str | None = None,
+    members_baseline: int | None = None,
+) -> int:
+    """Прогресс задания: max(учёта бота, прирост участников канала с baseline)."""
+    del invite_url  # больше не трогаем invite ради счётчика
     joins = await count_channel_joins(channel_id)
-    invite_count = None
-    if bot is not None and invite_url:
-        invite_count = await sync_invite_member_count(bot, channel_id, invite_url)
-    joined = max(joins, int(invite_count or 0))
+    growth = 0
+    baseline = members_baseline
+    if baseline is None:
+        db = await db_conn()
+        try:
+            cursor = await db.execute(
+                "SELECT members_baseline FROM channels WHERE lower(channel_id) = ?",
+                (channel_id.lower(),),
+            )
+            row = await cursor.fetchone()
+            if row is not None:
+                baseline = _row_get(row, "members_baseline")
+            if baseline is None:
+                cursor = await db.execute(
+                    """
+                    SELECT members_baseline FROM file_channels
+                    WHERE lower(channel_id) = ? LIMIT 1
+                    """,
+                    (channel_id.lower(),),
+                )
+                row = await cursor.fetchone()
+                if row is not None:
+                    baseline = _row_get(row, "members_baseline")
+        finally:
+            await db.close()
+    if bot is not None and baseline is not None:
+        current = await get_chat_member_count_safe(bot, channel_id)
+        if current is not None:
+            try:
+                growth = max(0, int(current) - int(baseline))
+            except (TypeError, ValueError):
+                growth = 0
+    joined = max(joins, growth)
     db = await db_conn()
     try:
         await db.execute(
@@ -954,7 +1095,7 @@ async def refresh_channel_joined(bot: Bot | None, channel_id: str, invite_url: s
 
 
 async def prune_completed_global_channels(bot: Bot | None = None) -> list[str]:
-    """Удаляет доп. каналы, у которых выполнен лимит подписок. Mandatory не трогаем."""
+    """Удаляет доп. каналы с выполненным заданием: из проверки, file_channels и revoke invite."""
     removed: list[str] = []
     rows = await list_channels()
     for row in rows:
@@ -969,11 +1110,26 @@ async def prune_completed_global_channels(bot: Bot | None = None) -> list[str]:
         except (TypeError, ValueError):
             continue
         invite = _row_get(row, "invite_url")
-        joined = await refresh_channel_joined(bot, channel_id, str(invite) if invite else None)
+        baseline = _row_get(row, "members_baseline")
+        joined = await refresh_channel_joined(
+            bot,
+            channel_id,
+            str(invite) if invite else None,
+            int(baseline) if baseline is not None else None,
+        )
         if joined >= goal_n:
-            deleted = await delete_channel_by_id(int(row["id"]))
-            if deleted:
-                removed.append(deleted)
+            await purge_channel_everywhere(
+                bot,
+                channel_id,
+                invite_url=str(invite) if invite else None,
+            )
+            removed.append(channel_id)
+            logger.info(
+                "Канал %s выполнен (%s/%s) — убран из проверки и отозван invite",
+                channel_id,
+                joined,
+                goal_n,
+            )
     return removed
 
 
@@ -984,7 +1140,8 @@ async def prune_completed_file_channels(bot: Bot | None, file_hash: str | None =
         if file_hash:
             cursor = await db.execute(
                 """
-                SELECT file_hash, channel_id, subscriber_goal, joined_count, invite_url
+                SELECT file_hash, channel_id, subscriber_goal, joined_count,
+                       invite_url, members_baseline
                 FROM file_channels WHERE file_hash = ?
                 """,
                 (file_hash,),
@@ -992,7 +1149,8 @@ async def prune_completed_file_channels(bot: Bot | None, file_hash: str | None =
         else:
             cursor = await db.execute(
                 """
-                SELECT file_hash, channel_id, subscriber_goal, joined_count, invite_url
+                SELECT file_hash, channel_id, subscriber_goal, joined_count,
+                       invite_url, members_baseline
                 FROM file_channels
                 """
             )
@@ -1010,20 +1168,47 @@ async def prune_completed_file_channels(bot: Bot | None, file_hash: str | None =
             continue
         channel_id = str(row["channel_id"])
         invite = _row_get(row, "invite_url")
+        baseline = _row_get(row, "members_baseline")
         joined = await refresh_channel_joined(
-            bot, channel_id, str(invite) if invite else None
+            bot,
+            channel_id,
+            str(invite) if invite else None,
+            int(baseline) if baseline is not None else None,
         )
         if joined >= goal_n:
+            # Сначала убрать только у этого файла; если канала больше нигде нет — revoke.
             db = await db_conn()
             try:
                 await db.execute(
-                    "DELETE FROM file_channels WHERE file_hash = ? AND channel_id = ?",
-                    (row["file_hash"], channel_id),
+                    "DELETE FROM file_channels WHERE file_hash = ? AND lower(channel_id) = ?",
+                    (row["file_hash"], channel_id.lower()),
                 )
                 await db.commit()
+                cursor = await db.execute(
+                    "SELECT 1 FROM file_channels WHERE lower(channel_id) = ? LIMIT 1",
+                    (channel_id.lower(),),
+                )
+                still_used = await cursor.fetchone() is not None
+                cursor = await db.execute(
+                    "SELECT 1 FROM channels WHERE lower(channel_id) = ? LIMIT 1",
+                    (channel_id.lower(),),
+                )
+                still_global = await cursor.fetchone() is not None
             finally:
                 await db.close()
+            if not still_used and not still_global:
+                await revoke_channel_invite(
+                    bot, channel_id, str(invite) if invite else None
+                )
+                await clear_channel_invite_storage(channel_id)
             removed.append(channel_id)
+            logger.info(
+                "file_channels %s / %s выполнен (%s/%s)",
+                row["file_hash"],
+                channel_id,
+                joined,
+                goal_n,
+            )
     return removed
 
 
@@ -1045,7 +1230,7 @@ async def get_owner_previous_channels(owner_id: int) -> list[dict]:
         file_hash = str(row["file_hash"])
         cursor = await db.execute(
             """
-            SELECT channel_id, invite_url, subscriber_goal, joined_count
+            SELECT channel_id, invite_url, subscriber_goal, joined_count, members_baseline
             FROM file_channels WHERE file_hash = ? ORDER BY channel_id
             """,
             (file_hash,),
@@ -1059,6 +1244,7 @@ async def get_owner_previous_channels(owner_id: int) -> list[dict]:
                     "invite_url": _row_get(item, "invite_url"),
                     "subscriber_goal": _row_get(item, "subscriber_goal"),
                     "joined_count": int(_row_get(item, "joined_count", 0) or 0),
+                    "members_baseline": _row_get(item, "members_baseline"),
                 }
             )
         return result
@@ -1107,14 +1293,20 @@ async def insert_channel(
             return False, err
         invite_url = created
 
+    baseline = None
+    if bot is not None:
+        baseline = await get_chat_member_count_safe(bot, channel)
+
     db = await db_conn()
     try:
         await db.execute(
             """
-            INSERT INTO channels (channel_id, invite_url, subscriber_goal, joined_count)
-            VALUES (?, ?, ?, 0)
+            INSERT INTO channels (
+                channel_id, invite_url, subscriber_goal, joined_count, members_baseline
+            )
+            VALUES (?, ?, ?, 0, ?)
             """,
-            (channel, invite_url, subscriber_goal),
+            (channel, invite_url, subscriber_goal, baseline),
         )
         await db.commit()
     finally:
@@ -1176,7 +1368,7 @@ async def add_channel(raw: str, bot: Bot | None = None) -> tuple[bool, str, str 
     return ok, text, None
 
 
-async def delete_channel_by_ref(raw: str) -> tuple[bool, str]:
+async def delete_channel_by_ref(raw: str, bot: Bot | None = None) -> tuple[bool, str]:
     channel = normalize_channel(raw)
     if channel is None:
         return False, "Отправьте юзернейм канала (с @) или числовой ID."
@@ -1185,37 +1377,40 @@ async def delete_channel_by_ref(raw: str) -> tuple[bool, str]:
 
     db = await db_conn()
     try:
-        cursor = await db.execute("SELECT id, channel_id FROM channels")
-        rows = await cursor.fetchall()
-        target_id = None
-        for row in rows:
-            if str(row["channel_id"]).lower() == channel.lower():
-                target_id = row["id"]
-                break
-        if target_id is None:
+        cursor = await db.execute(
+            "SELECT id, channel_id, invite_url FROM channels WHERE lower(channel_id) = ?",
+            (channel.lower(),),
+        )
+        row = await cursor.fetchone()
+        if row is None:
             return False, "Канал не найден."
-        await db.execute("DELETE FROM channels WHERE id = ?", (target_id,))
-        await db.commit()
+        invite = _row_get(row, "invite_url")
     finally:
         await db.close()
+    await purge_channel_everywhere(
+        bot, channel, invite_url=str(invite) if invite else None
+    )
     return True, f"Канал {channel} удалён."
 
 
-async def delete_channel_by_id(channel_pk: int) -> str | None:
+async def delete_channel_by_id(channel_pk: int, bot: Bot | None = None) -> str | None:
     db = await db_conn()
     try:
         cursor = await db.execute(
-            "SELECT channel_id FROM channels WHERE id = ?",
+            "SELECT channel_id, invite_url FROM channels WHERE id = ?",
             (channel_pk,),
         )
         row = await cursor.fetchone()
         if row is None:
             return None
-        await db.execute("DELETE FROM channels WHERE id = ?", (channel_pk,))
-        await db.commit()
-        return str(row["channel_id"])
+        channel_id = str(row["channel_id"])
+        invite = _row_get(row, "invite_url")
     finally:
         await db.close()
+    await purge_channel_everywhere(
+        bot, channel_id, invite_url=str(invite) if invite else None
+    )
+    return channel_id
 
 async def save_content(
     file_type: str,
@@ -1278,9 +1473,10 @@ async def save_content(
                     await db.execute(
                         """
                         INSERT OR IGNORE INTO file_channels (
-                            file_hash, channel_id, invite_url, subscriber_goal, joined_count
+                            file_hash, channel_id, invite_url, subscriber_goal,
+                            joined_count, members_baseline
                         )
-                        VALUES (?, ?, ?, ?, ?)
+                        VALUES (?, ?, ?, ?, ?, ?)
                         """,
                         (
                             file_hash,
@@ -1288,6 +1484,7 @@ async def save_content(
                             meta.get("invite_url"),
                             meta.get("subscriber_goal"),
                             int(meta.get("joined_count") or 0),
+                            meta.get("members_baseline"),
                         ),
                     )
                 await db.commit()
@@ -1710,9 +1907,11 @@ async def check_subscriptions(
     user_id: int,
     file_hash: str | None = None,
 ) -> tuple[list[str], list[str]]:
+    # 1) Сначала снимаем выполненные задания — иначе юзер увидит мёртвую кнопку.
     await prune_completed_global_channels(bot)
     if file_hash:
         await prune_completed_file_channels(bot, file_hash)
+    # 2) Актуальный список после prune.
     channels = (
         await channels_for_file(file_hash)
         if file_hash
@@ -1731,9 +1930,21 @@ async def check_subscriptions(
         else:
             if channel.lower() not in MANDATORY_LOOKUP:
                 await record_channel_join(channel, user_id)
+    # 3) Повторный prune: этот юзер мог закрыть цель.
     await prune_completed_global_channels(bot)
     if file_hash:
         await prune_completed_file_channels(bot, file_hash)
+    # 4) Ещё раз отфильтровать missing/failed на случай только что снятого канала.
+    alive = {
+        c.lower()
+        for c in (
+            await channels_for_file(file_hash)
+            if file_hash
+            else await required_channels()
+        )
+    }
+    missing = [c for c in missing if c.lower() in alive]
+    failed = [c for c in failed if c.lower() in alive]
     return missing, failed
 
 
@@ -1765,8 +1976,12 @@ async def channel_list_text(rows: list[sqlite3.Row], bot: Bot | None = None) -> 
     for idx, row in enumerate(rows, start=1):
         channel_id = str(row["channel_id"])
         invite = _row_get(row, "invite_url") or await get_invite_url(channel_id)
+        baseline = _row_get(row, "members_baseline")
         joined = await refresh_channel_joined(
-            bot, channel_id, str(invite) if invite else None
+            bot,
+            channel_id,
+            str(invite) if invite else None,
+            int(baseline) if baseline is not None else None,
         )
         goal = _row_get(row, "subscriber_goal")
         progress = format_goal_progress(joined, goal)
@@ -2038,6 +2253,7 @@ async def file_stats_text(
     file_hash: str,
     *,
     file_channels_only: bool = False,
+    bot: Bot | None = None,
 ) -> str | None:
     """file_channels_only=True — только каналы файла (для субадмина), без каналов всего бота."""
     row = await get_file(file_hash)
@@ -2069,8 +2285,20 @@ async def file_stats_text(
         finally:
             await db.close()
 
+    share_line = f"Ссылка: (не удалось собрать, file_id={file_hash})"
+    if bot is not None:
+        try:
+            username = await ensure_username(bot)
+            share_line = (
+                f"Ссылка: https://t.me/{username}?start={file_hash}\n"
+                f"t.me/{username}?start={file_hash}"
+            )
+        except Exception:
+            share_line = f"Ссылка: ?start={file_hash}"
+
     lines = [
         f"Файл: {file_hash}",
+        share_line,
         f"Получили: {downloads}",
         f"Автор: {owner_label}",
         "Каналы подписки:",
@@ -2492,12 +2720,12 @@ async def cmd_info(message: Message, state: FSMContext, bot: Bot) -> None:
 
 
 @admin_router.message(Command("get"))
-async def cmd_get(message: Message, command: CommandObject, state: FSMContext) -> None:
+async def cmd_get(message: Message, command: CommandObject, state: FSMContext, bot: Bot) -> None:
     file_hash = command_argument(command)
     if not file_hash or not HASH_RE.fullmatch(file_hash):
         await message.answer("Формат: /get file_id")
         return
-    text = await file_stats_text(file_hash)
+    text = await file_stats_text(file_hash, bot=bot)
     if text is None:
         await message.answer("Файл не найден.")
         return
@@ -2643,7 +2871,7 @@ async def cmd_delchannel(message: Message, command: CommandObject, state: FSMCon
     argument = command_argument(command)
     if argument:
         await state.clear()
-        ok, text = await delete_channel_by_ref(argument)
+        ok, text = await delete_channel_by_ref(argument, bot)
         await message.answer(text)
         await show_channels_panel(message, state, bot)
         return
@@ -2949,7 +3177,7 @@ async def on_wait_sub_limit_value(message: Message, state: FSMContext, bot: Bot)
 
 @admin_router.message(AdminStates.delete_channel, F.text, ~F.text.startswith("/"))
 async def on_delete_channel_text(message: Message, state: FSMContext, bot: Bot) -> None:
-    ok, text = await delete_channel_by_ref(message.text or "")
+    ok, text = await delete_channel_by_ref(message.text or "", bot)
     await message.answer(text)
     if ok:
         await state.clear()
@@ -3093,7 +3321,7 @@ async def cb_a_ch_delete(callback: CallbackQuery, state: FSMContext, bot: Bot) -
     if not raw_id.isdigit():
         await callback.answer("Канал не найден", show_alert=True)
         return
-    deleted = await delete_channel_by_id(int(raw_id))
+    deleted = await delete_channel_by_id(int(raw_id), bot)
     if deleted is None:
         await callback.answer("Канал не найден", show_alert=True)
         return
@@ -3227,7 +3455,7 @@ async def cb_delete_channel_legacy(callback: CallbackQuery, state: FSMContext, b
     if not raw_id.isdigit():
         await callback.answer("Канал не найден", show_alert=True)
         return
-    deleted = await delete_channel_by_id(int(raw_id))
+    deleted = await delete_channel_by_id(int(raw_id), bot)
     if deleted is None:
         await callback.answer("Канал не найден", show_alert=True)
         return
@@ -3253,6 +3481,7 @@ async def _subadmin_append_pending_channel(
         else:
             await event.answer(err)
         return
+    baseline = await get_chat_member_count_safe(bot, channel)
     data = await state.get_data()
     pending = list(data.get("pending_channels") or [])
     pending.append(
@@ -3261,6 +3490,7 @@ async def _subadmin_append_pending_channel(
             "invite_url": created,
             "subscriber_goal": goal,
             "joined_count": 0,
+            "members_baseline": baseline,
         }
     )
     await state.update_data(pending_channels=pending, pending_channel=None)
@@ -3415,7 +3645,9 @@ async def sub_cmd_get(message: Message, command: CommandObject) -> None:
         await message.answer("Доступна только статистика ваших файлов.")
         return
     await prune_completed_file_channels(message.bot, file_hash)
-    text = await file_stats_text(file_hash, file_channels_only=True)
+    text = await file_stats_text(
+        file_hash, file_channels_only=True, bot=message.bot
+    )
     await message.answer(text or "Файл не найден.", link_preview_options=NO_LINK)
 
 
@@ -3791,6 +4023,7 @@ async def main() -> None:
     await init_db()
     bot = Bot(token=BOT_TOKEN)
     dp = Dispatcher(storage=MemoryStorage())
+    # Порядок важен: сначала админы/субадмины, потом обычные пользователи.
     dp.include_router(admin_router)
     dp.include_router(subadmin_router)
     dp.include_router(router)
@@ -3798,6 +4031,12 @@ async def main() -> None:
     try:
         me = await bot.get_me()
         await setup_admin_commands(bot)
+        try:
+            fixed = await refresh_goal_invites_unlimited(bot)
+            if fixed:
+                logger.info("Пересозданы invite без лимита: %s каналов", fixed)
+        except Exception as exc:
+            logger.warning("refresh_goal_invites_unlimited: %s", exc)
         db_label = (
             f"turso:{TURSO_DATABASE_URL}" if USE_TURSO else f"sqlite:{DB_PATH}"
         )
