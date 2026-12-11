@@ -1268,7 +1268,8 @@ async def save_content(
                         1 if use_global_channels else 0,
                     ),
                 )
-                metas: list[dict] = list(extra_channel_meta or [])                if not metas and extra_channels:
+                metas: list[dict] = list(extra_channel_meta or [])
+                if not metas and extra_channels:
                     metas = [{"channel_id": ch} for ch in extra_channels]
                 for meta in metas:
                     channel = str(meta.get("channel_id") or "").strip()
