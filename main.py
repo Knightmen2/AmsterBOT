@@ -2034,7 +2034,12 @@ async def show_subadmin_home(
     await store_panel(state, msg)
 
 
-async def file_stats_text(file_hash: str) -> str | None:
+async def file_stats_text(
+    file_hash: str,
+    *,
+    file_channels_only: bool = False,
+) -> str | None:
+    """file_channels_only=True — только каналы файла (для субадмина), без каналов всего бота."""
     row = await get_file(file_hash)
     if row is None:
         return None
@@ -2074,21 +2079,8 @@ async def file_stats_text(file_hash: str) -> str | None:
         use_global = int(_row_get(row, "use_global_channels", 1) or 1)
     except (TypeError, ValueError):
         use_global = 1
-    if use_global:
-        for channel in await required_channels():
-            if channel.lower() in MANDATORY_LOOKUP:
-                lines.append(f"• {channel} (обязательный)")
-                continue
-            joined = await count_channel_joins(channel)
-            # goal from channels table
-            goal = None
-            for crow in await list_channels():
-                if str(crow["channel_id"]).lower() == channel.lower():
-                    goal = _row_get(crow, "subscriber_goal")
-                    joined = int(_row_get(crow, "joined_count", joined) or joined)
-                    break
-            lines.append(f"• {channel} {format_goal_progress(joined, goal)}")
-    else:
+
+    async def _append_file_channels() -> None:
         db = await db_conn()
         try:
             cursor = await db.execute(
@@ -2102,14 +2094,34 @@ async def file_stats_text(file_hash: str) -> str | None:
         finally:
             await db.close()
         if not ch_rows:
-            lines.append("• (только обязательный AmsterCheats)")
+            lines.append("• каналы для файла не заданы")
+            return
         for crow in ch_rows:
             channel = str(crow["channel_id"])
-            joined = int(_row_get(crow, "joined_count", 0) or 0)
             goal = _row_get(crow, "subscriber_goal")
+            joined = await count_channel_joins(channel)
+            stored = int(_row_get(crow, "joined_count", 0) or 0)
+            joined = max(joined, stored)
             lines.append(f"• {channel} {format_goal_progress(joined, goal)}")
-        for channel in MANDATORY_CHANNELS:
-            lines.append(f"• {channel} (обязательный)")
+
+    if file_channels_only or not use_global:
+        await _append_file_channels()
+    else:
+        for channel in await required_channels():
+            if channel.lower() in MANDATORY_LOOKUP:
+                lines.append(f"• {channel} (обязательный)")
+                continue
+            joined = await count_channel_joins(channel)
+            goal = None
+            for crow in await list_channels():
+                if str(crow["channel_id"]).lower() == channel.lower():
+                    goal = _row_get(crow, "subscriber_goal")
+                    joined = max(
+                        joined,
+                        int(_row_get(crow, "joined_count", joined) or joined),
+                    )
+                    break
+            lines.append(f"• {channel} {format_goal_progress(joined, goal)}")
     return "\n".join(lines)
 
 
@@ -3403,7 +3415,7 @@ async def sub_cmd_get(message: Message, command: CommandObject) -> None:
         await message.answer("Доступна только статистика ваших файлов.")
         return
     await prune_completed_file_channels(message.bot, file_hash)
-    text = await file_stats_text(file_hash)
+    text = await file_stats_text(file_hash, file_channels_only=True)
     await message.answer(text or "Файл не найден.", link_preview_options=NO_LINK)
 
 
