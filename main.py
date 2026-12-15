@@ -47,6 +47,7 @@ from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import (
     BotCommand,
     BotCommandScopeChat,
+    BufferedInputFile,
     CallbackQuery,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
@@ -57,6 +58,10 @@ from aiogram.types import (
 )
 from aiogram.utils.text_decorations import html_decoration
 import html as html_lib
+from collections import defaultdict, deque
+from time import monotonic
+import io
+import tempfile
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "8573398640:AAELCe9o54NX2Tm0Dsewcxln2ytDhHpuA_I").strip()
 _DEFAULT_ADMINS = "7479229021,823427049"
@@ -157,7 +162,10 @@ class AdminStates(StatesGroup):
     add_channel = State()
     add_channel_resolve = State()
     add_channel_goal = State()
+    add_channel_title = State()
     delete_channel = State()
+    pause_channel = State()
+    resume_channel = State()
     set_link_channel = State()
     set_link_url = State()
     wait_ad_post = State()
@@ -165,6 +173,7 @@ class AdminStates(StatesGroup):
     wait_sub_del = State()
     wait_sub_limit_user = State()
     wait_sub_limit_value = State()
+    wait_flood_value = State()
 
 
 class SubAdminStates(StatesGroup):
@@ -173,6 +182,7 @@ class SubAdminStates(StatesGroup):
     add_channel = State()
     add_channel_resolve = State()
     add_channel_goal = State()
+    add_channel_title = State()
 
 
 def chat_target(channel: str) -> int | str:
@@ -487,10 +497,16 @@ async def init_db() -> None:
             "ALTER TABLE channels ADD COLUMN subscriber_goal INTEGER",
             "ALTER TABLE channels ADD COLUMN joined_count INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE channels ADD COLUMN members_baseline INTEGER",
+            "ALTER TABLE channels ADD COLUMN button_title TEXT",
+            "ALTER TABLE channels ADD COLUMN is_paused INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE channels ADD COLUMN added_by INTEGER",
             "ALTER TABLE file_channels ADD COLUMN subscriber_goal INTEGER",
             "ALTER TABLE file_channels ADD COLUMN joined_count INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE file_channels ADD COLUMN invite_url TEXT",
             "ALTER TABLE file_channels ADD COLUMN members_baseline INTEGER",
+            "ALTER TABLE file_channels ADD COLUMN button_title TEXT",
+            "ALTER TABLE file_channels ADD COLUMN is_paused INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE file_channels ADD COLUMN added_by INTEGER",
         ):
             try:
                 await db.execute(col_sql)
@@ -771,18 +787,26 @@ async def set_invite_url(channel: str, invite: str | None) -> tuple[bool, str]:
     return True, f"Invite-ссылка для {channel_norm} снята."
 
 
-async def required_channels() -> list[str]:
+async def required_channels(*, include_paused: bool = False) -> list[str]:
+    """Каналы для проверки подписки. Пауза → не требуем у пользователя."""
     channels = list(MANDATORY_CHANNELS)
     seen = set(MANDATORY_LOOKUP)
     db = await db_conn()
     try:
-        cursor = await db.execute("SELECT channel_id FROM channels ORDER BY id")
+        cursor = await db.execute(
+            """
+            SELECT channel_id, is_paused FROM channels ORDER BY id
+            """
+        )
         rows = await cursor.fetchall()
     finally:
         await db.close()
     for row in rows:
         channel_id = (row["channel_id"] or "").strip()
         key = channel_id.lower()
+        paused = int(_row_get(row, "is_paused", 0) or 0)
+        if not include_paused and paused:
+            continue
         if channel_id and key not in seen and key not in _REMOVED_CHANNELS:
             seen.add(key)
             channels.append(channel_id)
@@ -795,13 +819,158 @@ async def list_channels() -> list[sqlite3.Row]:
         cursor = await db.execute(
             """
             SELECT id, channel_id, invite_url, subscriber_goal, joined_count,
-                   members_baseline
+                   members_baseline, button_title, is_paused, added_by
             FROM channels ORDER BY id
             """
         )
         return await cursor.fetchall()
     finally:
         await db.close()
+
+
+async def clear_channel_join_history(channel_id: str) -> None:
+    """Сброс счётчика при повторном добавлении того же канала."""
+    key = (channel_id or "").strip().lower()
+    if not key:
+        return
+    db = await db_conn()
+    try:
+        await db.execute(
+            "DELETE FROM channel_joins WHERE lower(channel_id) = ?",
+            (key,),
+        )
+        await db.commit()
+    finally:
+        await db.close()
+
+
+async def set_channel_paused(channel_pk: int, paused: bool) -> str | None:
+    db = await db_conn()
+    try:
+        cursor = await db.execute(
+            "SELECT channel_id FROM channels WHERE id = ?",
+            (channel_pk,),
+        )
+        row = await cursor.fetchone()
+        if row is None:
+            return None
+        await db.execute(
+            "UPDATE channels SET is_paused = ? WHERE id = ?",
+            (1 if paused else 0, channel_pk),
+        )
+        await db.commit()
+        return str(row["channel_id"])
+    finally:
+        await db.close()
+
+
+async def get_button_title(channel: str) -> str | None:
+    key = (channel or "").strip().lower()
+    db = await db_conn()
+    try:
+        cursor = await db.execute(
+            "SELECT button_title FROM channels WHERE lower(channel_id) = ?",
+            (key,),
+        )
+        row = await cursor.fetchone()
+        if row and _row_get(row, "button_title"):
+            return str(row["button_title"]).strip() or None
+        cursor = await db.execute(
+            """
+            SELECT button_title FROM file_channels
+            WHERE lower(channel_id) = ? AND button_title IS NOT NULL
+            LIMIT 1
+            """,
+            (key,),
+        )
+        row = await cursor.fetchone()
+        if row and _row_get(row, "button_title"):
+            return str(row["button_title"]).strip() or None
+    finally:
+        await db.close()
+    return None
+
+
+# --- Flood / anti-overload -------------------------------------------------
+_FLOOD_DEFAULTS = {
+    "flood_enabled": "1",
+    "flood_user_max": "8",
+    "flood_user_window": "10",
+    "flood_user_ban": "60",
+    "flood_global_max": "45",
+    "flood_global_window": "10",
+}
+_user_hit_times: dict[int, deque[float]] = defaultdict(deque)
+_user_blocked_until: dict[int, float] = {}
+_global_hit_times: deque[float] = deque()
+
+
+async def meta_get(key: str, default: str | None = None) -> str | None:
+    db = await db_conn()
+    try:
+        cursor = await db.execute("SELECT value FROM meta WHERE key = ?", (key,))
+        row = await cursor.fetchone()
+        if row is None:
+            return default
+        return str(row["value"])
+    finally:
+        await db.close()
+
+
+async def meta_set(key: str, value: str) -> None:
+    db = await db_conn()
+    try:
+        await db.execute(
+            "INSERT INTO meta (key, value) VALUES (?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (key, value),
+        )
+        await db.commit()
+    finally:
+        await db.close()
+
+
+async def get_flood_settings() -> dict[str, int]:
+    out: dict[str, int] = {}
+    for key, default in _FLOOD_DEFAULTS.items():
+        raw = await meta_get(key, default)
+        try:
+            out[key] = int(str(raw).strip())
+        except (TypeError, ValueError):
+            out[key] = int(default)
+    return out
+
+
+async def flood_guard(user_id: int) -> str | None:
+    """None = ок; иначе текст причины (игнор запроса)."""
+    cfg = await get_flood_settings()
+    if not cfg.get("flood_enabled", 1):
+        return None
+    now = monotonic()
+    ban_until = _user_blocked_until.get(user_id, 0.0)
+    if ban_until > now:
+        return "flood_user"
+    # global
+    gwin = max(1, cfg["flood_global_window"])
+    gmax = max(1, cfg["flood_global_max"])
+    while _global_hit_times and now - _global_hit_times[0] > gwin:
+        _global_hit_times.popleft()
+    if len(_global_hit_times) >= gmax:
+        return "flood_global"
+    _global_hit_times.append(now)
+    # per-user
+    uwin = max(1, cfg["flood_user_window"])
+    umax = max(1, cfg["flood_user_max"])
+    uban = max(1, cfg["flood_user_ban"])
+    hits = _user_hit_times[user_id]
+    while hits and now - hits[0] > uwin:
+        hits.popleft()
+    hits.append(now)
+    if len(hits) > umax:
+        _user_blocked_until[user_id] = now + uban
+        hits.clear()
+        return "flood_user"
+    return None
 
 
 def _row_get(row: sqlite3.Row | dict, key: str, default=None):
@@ -1014,15 +1183,34 @@ async def purge_channel_everywhere(
     channel_id: str,
     *,
     invite_url: str | None = None,
+    notify_joined: int | None = None,
+    notify_goal: int | None = None,
 ) -> None:
     """Убрать канал из глобального списка, file_channels, meta и отозвать invite."""
     invite = invite_url
+    added_by = None
+    button_title = None
     if invite is None:
         invite = await get_invite_url(channel_id)
-    await revoke_channel_invite(bot, channel_id, invite)
-    await clear_channel_invite_storage(channel_id)
     db = await db_conn()
     try:
+        cursor = await db.execute(
+            """
+            SELECT invite_url, added_by, button_title, joined_count, subscriber_goal
+            FROM channels WHERE lower(channel_id) = ?
+            """,
+            (channel_id.lower(),),
+        )
+        row = await cursor.fetchone()
+        if row is not None:
+            if invite is None:
+                invite = _row_get(row, "invite_url")
+            added_by = _row_get(row, "added_by")
+            button_title = _row_get(row, "button_title")
+            if notify_joined is None:
+                notify_joined = _row_get(row, "joined_count")
+            if notify_goal is None:
+                notify_goal = _row_get(row, "subscriber_goal")
         await db.execute(
             "DELETE FROM channels WHERE lower(channel_id) = ?",
             (channel_id.lower(),),
@@ -1031,9 +1219,52 @@ async def purge_channel_everywhere(
             "DELETE FROM file_channels WHERE lower(channel_id) = ?",
             (channel_id.lower(),),
         )
+        await db.execute(
+            "DELETE FROM channel_joins WHERE lower(channel_id) = ?",
+            (channel_id.lower(),),
+        )
         await db.commit()
     finally:
         await db.close()
+    await revoke_channel_invite(bot, channel_id, str(invite) if invite else None)
+    await clear_channel_invite_storage(channel_id)
+    if bot is not None and notify_goal is not None:
+        await notify_channel_completed(
+            bot,
+            channel_id=channel_id,
+            invite=str(invite) if invite else None,
+            title=str(button_title) if button_title else None,
+            joined=int(notify_joined or notify_goal or 0),
+            goal=int(notify_goal),
+            added_by=int(added_by) if added_by else None,
+        )
+
+
+async def notify_channel_completed(
+    bot: Bot,
+    *,
+    channel_id: str,
+    invite: str | None,
+    title: str | None,
+    joined: int,
+    goal: int,
+    added_by: int | None,
+) -> None:
+    name = title or channel_id
+    link = invite or channel_id
+    text = (
+        f"✅ Задание выполнено.\n"
+        f"Канал «{name}» ({link}) достиг {joined}/{goal} подписчиков "
+        f"и удалён из списка."
+    )
+    targets: set[int] = set(ADMIN_IDS)
+    if added_by:
+        targets.add(int(added_by))
+    for uid in targets:
+        try:
+            await bot.send_message(uid, text, link_preview_options=NO_LINK)
+        except Exception as exc:
+            logger.warning("notify complete → %s: %s", uid, exc)
 
 
 async def refresh_channel_joined(
@@ -1141,7 +1372,7 @@ async def prune_completed_file_channels(bot: Bot | None, file_hash: str | None =
             cursor = await db.execute(
                 """
                 SELECT file_hash, channel_id, subscriber_goal, joined_count,
-                       invite_url, members_baseline
+                       invite_url, members_baseline, button_title, added_by
                 FROM file_channels WHERE file_hash = ?
                 """,
                 (file_hash,),
@@ -1150,7 +1381,7 @@ async def prune_completed_file_channels(bot: Bot | None, file_hash: str | None =
             cursor = await db.execute(
                 """
                 SELECT file_hash, channel_id, subscriber_goal, joined_count,
-                       invite_url, members_baseline
+                       invite_url, members_baseline, button_title, added_by
                 FROM file_channels
                 """
             )
@@ -1176,7 +1407,8 @@ async def prune_completed_file_channels(bot: Bot | None, file_hash: str | None =
             int(baseline) if baseline is not None else None,
         )
         if joined >= goal_n:
-            # Сначала убрать только у этого файла; если канала больше нигде нет — revoke.
+            added_by = _row_get(row, "added_by")
+            button_title = _row_get(row, "button_title")
             db = await db_conn()
             try:
                 await db.execute(
@@ -1201,6 +1433,17 @@ async def prune_completed_file_channels(bot: Bot | None, file_hash: str | None =
                     bot, channel_id, str(invite) if invite else None
                 )
                 await clear_channel_invite_storage(channel_id)
+                await clear_channel_join_history(channel_id)
+            if bot is not None:
+                await notify_channel_completed(
+                    bot,
+                    channel_id=channel_id,
+                    invite=str(invite) if invite else None,
+                    title=str(button_title) if button_title else None,
+                    joined=joined,
+                    goal=goal_n,
+                    added_by=int(added_by) if added_by else None,
+                )
             removed.append(channel_id)
             logger.info(
                 "file_channels %s / %s выполнен (%s/%s)",
@@ -1278,8 +1521,22 @@ async def insert_channel(
     subscriber_goal: int | None = None,
     *,
     create_bot_invite: bool = True,
+    button_title: str | None = None,
+    added_by: int | None = None,
 ) -> tuple[bool, str]:
-    current = await required_channels()
+    # Повторное добавление после выполнения задания: чистим старые joins/строки.
+    await clear_channel_join_history(channel)
+    db = await db_conn()
+    try:
+        await db.execute(
+            "DELETE FROM channels WHERE lower(channel_id) = ?",
+            (channel.lower(),),
+        )
+        await db.commit()
+    finally:
+        await db.close()
+
+    current = await required_channels(include_paused=True)
     if any(channel.lower() == item.lower() for item in current):
         if invite:
             ok, text = await set_invite_url(channel, invite)
@@ -1297,16 +1554,18 @@ async def insert_channel(
     if bot is not None:
         baseline = await get_chat_member_count_safe(bot, channel)
 
+    title = (button_title or "").strip() or None
     db = await db_conn()
     try:
         await db.execute(
             """
             INSERT INTO channels (
-                channel_id, invite_url, subscriber_goal, joined_count, members_baseline
+                channel_id, invite_url, subscriber_goal, joined_count,
+                members_baseline, button_title, is_paused, added_by
             )
-            VALUES (?, ?, ?, 0, ?)
+            VALUES (?, ?, ?, 0, ?, ?, 0, ?)
             """,
-            (channel, invite_url, subscriber_goal, baseline),
+            (channel, invite_url, subscriber_goal, baseline, title, added_by),
         )
         await db.commit()
     finally:
@@ -1317,6 +1576,8 @@ async def insert_channel(
 
     goal_text = "без лимита" if subscriber_goal is None else str(subscriber_goal)
     text = f"Канал {channel} добавлен.\nЦель подписок: {goal_text}"
+    if title:
+        text += f"\nНазвание кнопки: {title}"
     if invite_url:
         text += f"\nКнопка (amster bot): {invite_url}"
     probe_user = next(iter(ADMIN_IDS), 0)
@@ -1474,9 +1735,10 @@ async def save_content(
                         """
                         INSERT OR IGNORE INTO file_channels (
                             file_hash, channel_id, invite_url, subscriber_goal,
-                            joined_count, members_baseline
+                            joined_count, members_baseline, button_title,
+                            is_paused, added_by
                         )
-                        VALUES (?, ?, ?, ?, ?, ?)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             file_hash,
@@ -1485,6 +1747,9 @@ async def save_content(
                             meta.get("subscriber_goal"),
                             int(meta.get("joined_count") or 0),
                             meta.get("members_baseline"),
+                            meta.get("button_title"),
+                            int(meta.get("is_paused") or 0),
+                            meta.get("added_by"),
                         ),
                     )
                 await db.commit()
@@ -1528,15 +1793,25 @@ async def get_file(file_hash: str) -> sqlite3.Row | None:
         await db.close()
 
 
-async def get_file_channels(file_hash: str) -> list[str]:
+async def get_file_channels(file_hash: str, *, include_paused: bool = False) -> list[str]:
     db = await db_conn()
     try:
         cursor = await db.execute(
-            "SELECT channel_id FROM file_channels WHERE file_hash = ? ORDER BY channel_id",
+            """
+            SELECT channel_id, is_paused FROM file_channels
+            WHERE file_hash = ? ORDER BY channel_id
+            """,
             (file_hash,),
         )
         rows = await cursor.fetchall()
-        return [(row["channel_id"] or "").strip() for row in rows if row["channel_id"]]
+        out: list[str] = []
+        for row in rows:
+            if not include_paused and int(_row_get(row, "is_paused", 0) or 0):
+                continue
+            cid = (row["channel_id"] or "").strip()
+            if cid:
+                out.append(cid)
+        return out
     finally:
         await db.close()
 
@@ -1853,21 +2128,36 @@ async def delete_user(user_id: int) -> None:
         await db.close()
 
 
-async def bot_stats_text() -> str:
+async def bot_stats_text(bot: Bot | None = None) -> str:
     files_n = await count_files()
-    channels_n = len(await required_channels())
+    channels_n = len(await required_channels(include_paused=True))
     users_n = await count_users()
     popular_hash, popular_n = await most_popular_file()
     if popular_hash:
-        popular_line = f"Самый популярный файл: {popular_hash} ({popular_n} получений)"
+        if bot is not None:
+            try:
+                username = await ensure_username(bot)
+                url = f"https://t.me/{username}?start={popular_hash}"
+                popular_line = (
+                    f'Самый популярный файл: <a href="{url}">{popular_hash}</a> '
+                    f"({popular_n} получений)"
+                )
+            except Exception:
+                popular_line = (
+                    f"Самый популярный файл: {popular_hash} ({popular_n} получений)"
+                )
+        else:
+            popular_line = (
+                f"Самый популярный файл: {popular_hash} ({popular_n} получений)"
+            )
     else:
         popular_line = "Самый популярный файл: пока нет скачиваний"
     return (
-        "Статистика бота:\n"
-        f"Пользователей: {users_n}\n"
-        f"Каналов: {channels_n}\n"
-        f"Файлов: {files_n}\n"
-        f"{popular_line}"
+        "📊 Статистика бота:\n"
+        f"👥 Пользователей: {users_n}\n"
+        f"📢 Каналов: {channels_n}\n"
+        f"📁 Файлов: {files_n}\n"
+        f"⭐ {popular_line}"
     )
 
 
@@ -1963,7 +2253,7 @@ def gate_text(failed: list[str]) -> str:
 async def channel_list_text(rows: list[sqlite3.Row], bot: Bot | None = None) -> str:
     await prune_completed_global_channels(bot)
     rows = await list_channels()
-    lines = ["Обязательный канал AmsterCheats (всегда):"]
+    lines = ["📌 Обязательный канал AmsterCheats (всегда):"]
     for channel in MANDATORY_CHANNELS:
         if channel.lower() in _REMOVED_CHANNELS:
             continue
@@ -1972,7 +2262,7 @@ async def channel_list_text(rows: list[sqlite3.Row], bot: Bot | None = None) -> 
     if not rows:
         lines.append("\nДополнительные каналы не добавлены.")
         return "\n".join(lines)
-    lines.append("\nДополнительные каналы:")
+    lines.append("\n📋 Дополнительные каналы:")
     for idx, row in enumerate(rows, start=1):
         channel_id = str(row["channel_id"])
         invite = _row_get(row, "invite_url") or await get_invite_url(channel_id)
@@ -1985,19 +2275,38 @@ async def channel_list_text(rows: list[sqlite3.Row], bot: Bot | None = None) -> 
         )
         goal = _row_get(row, "subscriber_goal")
         progress = format_goal_progress(joined, goal)
-        line = f"{idx}. {channel_id} {progress}"
+        paused = int(_row_get(row, "is_paused", 0) or 0)
+        title = _row_get(row, "button_title")
+        mark = "⏸ " if paused else ""
+        name = f"{title} ({channel_id})" if title else channel_id
+        line = f"{idx}. {mark}{name} {progress}"
         if invite:
-            line += f"\n   кнопка: {invite}"
+            line += f"\n   ссылка: {invite}"
         lines.append(line)
     return "\n".join(lines)
+
+
+def _chunk_buttons(
+    buttons: list[InlineKeyboardButton], per_row: int = 2
+) -> list[list[InlineKeyboardButton]]:
+    rows: list[list[InlineKeyboardButton]] = []
+    for i in range(0, len(buttons), per_row):
+        rows.append(buttons[i : i + per_row])
+    return rows
 
 
 def admin_home_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
-            [InlineKeyboardButton(text="Рассылка", callback_data="a:ad")],
-            [InlineKeyboardButton(text="Субадмины", callback_data="a:subs")],
-            [InlineKeyboardButton(text="Каналы", callback_data="a:chs")],
+            [
+                InlineKeyboardButton(text="📣 Рассылка", callback_data="a:ad"),
+                InlineKeyboardButton(text="👥 Субадмины", callback_data="a:subs"),
+            ],
+            [
+                InlineKeyboardButton(text="📢 Каналы", callback_data="a:chs"),
+                InlineKeyboardButton(text="🛡 Антифлуд", callback_data="a:flood"),
+            ],
+            [InlineKeyboardButton(text="💾 Экспорт БД", callback_data="a:exportdb")],
         ]
     )
 
@@ -2008,47 +2317,72 @@ def admin_keyboard() -> InlineKeyboardMarkup:
 
 
 def admin_channels_keyboard(rows: list[sqlite3.Row]) -> InlineKeyboardMarkup:
-    buttons: list[list[InlineKeyboardButton]] = [
-        [InlineKeyboardButton(text="Добавить канал", callback_data="a:ch:add")],
-        [InlineKeyboardButton(text="Удалить канал", callback_data="a:ch:del")],
-    ]
-    for row in rows[:20]:
-        label = f"🗑 {row['channel_id']}"
-        if len(label) > 64:
-            label = label[:61] + "..."
-        buttons.append(
-            [InlineKeyboardButton(text=label, callback_data=f"a:ch:d:{row['id']}")]
-        )
-    buttons.append([InlineKeyboardButton(text="« Назад", callback_data="a:home")])
-    return InlineKeyboardMarkup(inline_keyboard=buttons)
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="➕ Добавить", callback_data="a:ch:add"),
+                InlineKeyboardButton(text="🗑 Удалить", callback_data="a:ch:del"),
+            ],
+            [
+                InlineKeyboardButton(text="⏸ Пауза", callback_data="a:ch:pause"),
+                InlineKeyboardButton(text="▶️ Включить", callback_data="a:ch:resume"),
+            ],
+            [InlineKeyboardButton(text="« Назад", callback_data="a:home")],
+        ]
+    )
 
 
 def admin_subadmins_keyboard(rows: list[sqlite3.Row]) -> InlineKeyboardMarkup:
     buttons: list[list[InlineKeyboardButton]] = [
-        [InlineKeyboardButton(text="Добавить", callback_data="a:sub:add")],
-        [InlineKeyboardButton(text="Удалить", callback_data="a:sub:del")],
-        [InlineKeyboardButton(text="Установить лимит", callback_data="a:sub:lim")],
+        [InlineKeyboardButton(text="➕ Добавить субадмина", callback_data="a:sub:add")],
     ]
-    for row in rows[:15]:
+    pick: list[InlineKeyboardButton] = []
+    for row in rows[:20]:
         uname = _row_get(row, "username")
         label = f"@{uname}" if uname else str(row["user_id"])
         limit = int(_row_get(row, "file_limit", 0) or 0)
         used = int(_row_get(row, "files_count", 0) or 0)
         lim = "∞" if limit <= 0 else str(limit)
-        text = f"{label} {used}/{lim}"
+        text = f"👤 {label} {used}/{lim}"
         if len(text) > 64:
             text = text[:61] + "..."
-        buttons.append(
-            [InlineKeyboardButton(text=text, callback_data=f"a:sub:i:{row['user_id']}")]
+        pick.append(
+            InlineKeyboardButton(text=text, callback_data=f"a:sub:i:{row['user_id']}")
         )
+    buttons.extend(_chunk_buttons(pick, 1))
     buttons.append([InlineKeyboardButton(text="« Назад", callback_data="a:home")])
     return InlineKeyboardMarkup(inline_keyboard=buttons)
+
+
+def subadmin_manage_keyboard(uid: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="🗑 Удалить", callback_data=f"a:sub:d:{uid}"),
+                InlineKeyboardButton(text="🔢 Лимит", callback_data=f"a:sub:l:{uid}"),
+            ],
+            [InlineKeyboardButton(text="« Назад", callback_data="a:subs")],
+        ]
+    )
 
 
 def goal_keyboard(back_cb: str = "a:chs") -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
-            [InlineKeyboardButton(text="Без лимита", callback_data="a:goal:u")],
+            [InlineKeyboardButton(text="♾ Без лимита", callback_data="a:goal:u")],
+            [InlineKeyboardButton(text="« Назад", callback_data=back_cb)],
+        ]
+    )
+
+
+def title_keyboard(back_cb: str = "a:chs") -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="📛 Имя канала", callback_data="a:title:default"
+                )
+            ],
             [InlineKeyboardButton(text="« Назад", callback_data=back_cb)],
         ]
     )
@@ -2057,8 +2391,10 @@ def goal_keyboard(back_cb: str = "a:chs") -> InlineKeyboardMarkup:
 def subadmin_home_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
-            [InlineKeyboardButton(text="Добавить файл", callback_data="sa:addfile")],
-            [InlineKeyboardButton(text="Добавить канал к файлу", callback_data="sa:addch")],
+            [
+                InlineKeyboardButton(text="📁 Добавить файл", callback_data="sa:addfile"),
+                InlineKeyboardButton(text="📢 Канал к файлу", callback_data="sa:addch"),
+            ]
         ]
     )
 
@@ -2067,24 +2403,142 @@ def reuse_channels_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
-                InlineKeyboardButton(text="Да, те же каналы", callback_data="sa:reuse:y"),
-                InlineKeyboardButton(text="Нет, новые", callback_data="sa:reuse:n"),
+                InlineKeyboardButton(text="✅ Те же каналы", callback_data="sa:reuse:y"),
+                InlineKeyboardButton(text="🆕 Новые", callback_data="sa:reuse:n"),
             ]
         ]
     )
 
 
 def delete_keyboard(rows: list[sqlite3.Row]) -> InlineKeyboardMarkup:
-    buttons: list[list[InlineKeyboardButton]] = []
+    buttons: list[InlineKeyboardButton] = []
     for row in rows:
-        label = f"Удалить {row['channel_id']}"
+        label = f"🗑 {row['channel_id']}"
         if len(label) > 64:
             label = label[:61] + "..."
         buttons.append(
-            [InlineKeyboardButton(text=label, callback_data=f"a:ch:d:{row['id']}")]
+            InlineKeyboardButton(text=label, callback_data=f"a:ch:d:{row['id']}")
         )
-    buttons.append([InlineKeyboardButton(text="« Назад", callback_data="a:chs")])
-    return InlineKeyboardMarkup(inline_keyboard=buttons)
+    rows_kb = _chunk_buttons(buttons, 1)
+    rows_kb.append([InlineKeyboardButton(text="« Назад", callback_data="a:chs")])
+    return InlineKeyboardMarkup(inline_keyboard=rows_kb)
+
+
+def pause_keyboard(rows: list[sqlite3.Row], *, resume: bool = False) -> InlineKeyboardMarkup:
+    buttons: list[InlineKeyboardButton] = []
+    for row in rows:
+        paused = int(_row_get(row, "is_paused", 0) or 0)
+        if resume and not paused:
+            continue
+        if not resume and paused:
+            continue
+        prefix = "▶️ " if resume else "⏸ "
+        label = f"{prefix}{row['channel_id']}"
+        if len(label) > 64:
+            label = label[:61] + "..."
+        cb = f"a:ch:r:{row['id']}" if resume else f"a:ch:p:{row['id']}"
+        buttons.append(InlineKeyboardButton(text=label, callback_data=cb))
+    rows_kb = _chunk_buttons(buttons, 1)
+    rows_kb.append([InlineKeyboardButton(text="« Назад", callback_data="a:chs")])
+    return InlineKeyboardMarkup(inline_keyboard=rows_kb)
+
+
+async def flood_panel_text() -> str:
+    cfg = await get_flood_settings()
+    on = "вкл" if cfg["flood_enabled"] else "выкл"
+    return (
+        "🛡 Антифлуд / защита от перегрузки\n\n"
+        f"Статус: <b>{on}</b>\n"
+        f"Юзер: макс {cfg['flood_user_max']} сообщ. / {cfg['flood_user_window']} сек → "
+        f"игнор {cfg['flood_user_ban']} сек\n"
+        f"Глобально: макс {cfg['flood_global_max']} запросов / "
+        f"{cfg['flood_global_window']} сек\n\n"
+        "Нажмите параметр, чтобы изменить число."
+    )
+
+
+def flood_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="🔌 Вкл/Выкл", callback_data="a:flood:toggle"),
+            ],
+            [
+                InlineKeyboardButton(text="👤 Макс/юзер", callback_data="a:flood:e:flood_user_max"),
+                InlineKeyboardButton(text="⏱ Окно юзера", callback_data="a:flood:e:flood_user_window"),
+            ],
+            [
+                InlineKeyboardButton(text="🚫 Бан сек", callback_data="a:flood:e:flood_user_ban"),
+                InlineKeyboardButton(text="🌍 Глоб.макс", callback_data="a:flood:e:flood_global_max"),
+            ],
+            [
+                InlineKeyboardButton(text="🌐 Глоб.окно", callback_data="a:flood:e:flood_global_window"),
+            ],
+            [InlineKeyboardButton(text="« Назад", callback_data="a:home")],
+        ]
+    )
+
+
+async def export_database_file() -> tuple[bytes, str]:
+    """Выгрузка всей БД в sqlite-файл (в т.ч. из Turso)."""
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+    name = f"amsterbot_export_{stamp}.db"
+    if not USE_TURSO and DB_PATH.exists():
+        return DB_PATH.read_bytes(), name
+
+    tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+    tmp_path = Path(tmp.name)
+    tmp.close()
+    try:
+        conn = sqlite3.connect(tmp_path)
+        try:
+            src = await db_conn()
+            try:
+                tables = [
+                    "channels",
+                    "files",
+                    "meta",
+                    "users",
+                    "sub_admins",
+                    "file_channels",
+                    "file_downloads",
+                    "channel_joins",
+                ]
+                for table in tables:
+                    try:
+                        cursor = await src.execute(f"SELECT * FROM {table}")
+                        rows = await cursor.fetchall()
+                    except Exception:
+                        continue
+                    if not rows:
+                        # create empty shell if possible
+                        continue
+                    cols = list(rows[0].keys()) if hasattr(rows[0], "keys") else []
+                    if not cols:
+                        continue
+                    col_sql = ", ".join(cols)
+                    conn.execute(
+                        f"CREATE TABLE IF NOT EXISTS {table} ({', '.join(c + ' TEXT' for c in cols)})"
+                    )
+                    for row in rows:
+                        values = [row[c] for c in cols]
+                        placeholders = ", ".join("?" for _ in cols)
+                        conn.execute(
+                            f"INSERT INTO {table} ({col_sql}) VALUES ({placeholders})",
+                            values,
+                        )
+                conn.commit()
+            finally:
+                await src.close()
+        finally:
+            conn.close()
+        data = tmp_path.read_bytes()
+        return data, name
+    finally:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except Exception:
+            pass
 
 
 async def store_panel(state: FSMContext, message: Message) -> None:
@@ -2132,25 +2586,26 @@ async def show_admin_home(
     state: FSMContext,
     bot: Bot,
 ) -> None:
-    text = await bot_stats_text()
+    text = await bot_stats_text(bot)
     kb = admin_home_keyboard()
+    kwargs = {
+        "reply_markup": kb,
+        "link_preview_options": NO_LINK,
+        "parse_mode": ParseMode.HTML,
+    }
     if isinstance(event, CallbackQuery):
         await event.answer()
         if isinstance(event.message, Message):
             try:
-                await event.message.edit_text(
-                    text, reply_markup=kb, link_preview_options=NO_LINK
-                )
+                await event.message.edit_text(text, **kwargs)
                 await store_panel(state, event.message)
                 return
             except TelegramBadRequest:
                 pass
-        msg = await bot.send_message(
-            event.from_user.id, text, reply_markup=kb, link_preview_options=NO_LINK
-        )
+        msg = await bot.send_message(event.from_user.id, text, **kwargs)
         await store_panel(state, msg)
         return
-    msg = await event.answer(text, reply_markup=kb, link_preview_options=NO_LINK)
+    msg = await event.answer(text, **kwargs)
     await store_panel(state, msg)
 
 
@@ -2354,7 +2809,8 @@ async def file_stats_text(
 
 
 async def channel_button(bot: Bot, channel: str) -> InlineKeyboardButton:
-    title = channel
+    custom_title = await get_button_title(channel)
+    title = custom_title or channel
     stored_invite = await get_invite_url(channel)
     chat = None
     try:
@@ -2367,9 +2823,9 @@ async def channel_button(bot: Bot, channel: str) -> InlineKeyboardButton:
         )
     url: str | None = None
     if chat is not None:
-        title = chat.title or channel
+        if not custom_title:
+            title = chat.title or channel
         if stored_invite:
-            # Трекинг-invite (должен вести в ЭТОТ канал — не ставь чужие ссылки).
             url = stored_invite
         elif chat.username:
             url = f"https://t.me/{chat.username}"
@@ -2382,7 +2838,8 @@ async def channel_button(bot: Bot, channel: str) -> InlineKeyboardButton:
                 try:
                     created = await bot.create_chat_invite_link(
                         chat_id=chat.id,
-                        name="amsterbot",
+                        name="amster bot",
+                        creates_join_request=False,
                     )
                     url = created.invite_link
                 except Exception as exc:
@@ -2391,7 +2848,6 @@ async def channel_button(bot: Bot, channel: str) -> InlineKeyboardButton:
                         channel,
                         exc,
                     )
-            # Не пишем auto-invite в meta — иначе легко перетереть чужим каналом.
     else:
         if stored_invite:
             url = stored_invite
@@ -2599,6 +3055,13 @@ async def cmd_start(message: Message, command: CommandObject, state: FSMContext,
     if message.from_user is None:
         return
 
+    if message.from_user.id not in ADMIN_IDS:
+        flood = await flood_guard(message.from_user.id)
+        if flood == "flood_global":
+            return
+        if flood == "flood_user":
+            return
+
     await touch_user(message.from_user)
 
     if not payload:
@@ -2633,6 +3096,11 @@ async def cmd_start(message: Message, command: CommandObject, state: FSMContext,
 
 @router.callback_query(F.data.startswith("check_sub:"))
 async def cb_check_sub(callback: CallbackQuery, bot: Bot) -> None:
+    if callback.from_user and callback.from_user.id not in ADMIN_IDS:
+        flood = await flood_guard(callback.from_user.id)
+        if flood:
+            await callback.answer("Слишком много запросов, подождите.", show_alert=True)
+            return
     file_hash = callback.data.split(":", 1)[1]
     if not HASH_RE.fullmatch(file_hash):
         await callback.answer("Файл не найден", show_alert=True)
@@ -2935,21 +3403,59 @@ def _parse_goal_text(raw: str) -> tuple[bool, int | None, str]:
     return False, None, "Пришлите число подписчиков или нажмите «Без лимита»."
 
 
+async def _ask_button_title(
+    target: Message | CallbackQuery,
+    state: FSMContext,
+    channel: str,
+    goal: int | None,
+) -> None:
+    await state.update_data(pending_channel=channel, pending_goal=goal)
+    await state.set_state(AdminStates.add_channel_title)
+    text = (
+        f"Канал {channel}.\n"
+        "Отправьте своё название кнопки\n"
+        "или нажмите «Имя канала»."
+    )
+    kb = title_keyboard("a:chs")
+    if isinstance(target, CallbackQuery):
+        if isinstance(target.message, Message):
+            try:
+                await target.message.edit_text(
+                    text, reply_markup=kb, link_preview_options=NO_LINK
+                )
+                await store_panel(state, target.message)
+                return
+            except TelegramBadRequest:
+                pass
+        await notify(target, text, reply_markup=kb)
+        return
+    msg = await target.answer(text, reply_markup=kb)
+    await store_panel(state, msg)
+
+
 async def _finish_add_global_channel(
-    message: Message,
+    message: Message | CallbackQuery,
     state: FSMContext,
     bot: Bot,
     channel: str,
     goal: int | None,
+    button_title: str | None = None,
 ) -> None:
+    uid = message.from_user.id if message.from_user else None
     ok, text = await insert_channel(
         channel,
         None,
         bot,
         subscriber_goal=goal,
         create_bot_invite=True,
+        button_title=button_title,
+        added_by=uid,
     )
     await state.clear()
+    if isinstance(message, CallbackQuery):
+        await notify(message, text)
+        await show_channels_panel(message, state, bot)
+        return
     await message.answer(text)
     await show_channels_panel(message, state, bot)
 
@@ -3094,7 +3600,28 @@ async def on_add_channel_goal(message: Message, state: FSMContext, bot: Bot) -> 
         await state.clear()
         await message.answer("Начните заново: Каналы → Добавить")
         return
-    await _finish_add_global_channel(message, state, bot, str(channel), goal)
+    await _ask_button_title(message, state, str(channel), goal)
+
+
+@admin_router.message(AdminStates.add_channel_title, F.text, ~F.text.startswith("/"))
+async def on_add_channel_title(message: Message, state: FSMContext, bot: Bot) -> None:
+    title = (message.text or "").strip()
+    if not title:
+        await message.answer("Пустое название. Пришлите текст или «Имя канала».")
+        return
+    if len(title) > 60:
+        title = title[:60]
+    data = await state.get_data()
+    channel = data.get("pending_channel")
+    goal = data.get("pending_goal")
+    if not channel:
+        await state.clear()
+        await message.answer("Начните заново.")
+        return
+    goal_n = int(goal) if isinstance(goal, int) else None
+    await _finish_add_global_channel(
+        message, state, bot, str(channel), goal_n, button_title=title
+    )
 
 
 @admin_router.message(AdminStates.wait_sub_add, F.text, ~F.text.startswith("/"))
@@ -3339,22 +3866,190 @@ async def cb_a_goal_unlimited(callback: CallbackQuery, state: FSMContext, bot: B
         await callback.answer("Нет канала", show_alert=True)
         return
     await callback.answer("Без лимита")
+    await state.update_data(pending_goal=None)
     if scope == "subadmin":
-        await _subadmin_append_pending_channel(callback, state, bot, str(channel), None)
+        await state.set_state(SubAdminStates.add_channel_title)
+        text = (
+            f"Канал {channel}.\n"
+            "Отправьте название кнопки или «Имя канала»."
+        )
+        kb = title_keyboard("sa:addch")
+        if isinstance(callback.message, Message):
+            try:
+                await callback.message.edit_text(
+                    text, reply_markup=kb, link_preview_options=NO_LINK
+                )
+                await store_panel(state, callback.message)
+                return
+            except TelegramBadRequest:
+                pass
+        await notify(callback, text, reply_markup=kb)
         return
-    # reuse message path via fake finish
-    ok, text = await insert_channel(
-        str(channel), None, bot, subscriber_goal=None, create_bot_invite=True
+    await _ask_button_title(callback, state, str(channel), None)
+
+
+@admin_router.callback_query(F.data == "a:title:default")
+async def cb_a_title_default(callback: CallbackQuery, state: FSMContext, bot: Bot) -> None:
+    data = await state.get_data()
+    channel = data.get("pending_channel")
+    goal = data.get("pending_goal")
+    scope = data.get("channel_scope") or "global"
+    if not channel:
+        await callback.answer("Нет канала", show_alert=True)
+        return
+    await callback.answer("Имя канала")
+    goal_n = int(goal) if isinstance(goal, int) else None
+    if scope == "subadmin":
+        await _subadmin_append_pending_channel(
+            callback, state, bot, str(channel), goal_n, button_title=None
+        )
+        return
+    await _finish_add_global_channel(
+        callback, state, bot, str(channel), goal_n, button_title=None
     )
-    await state.clear()
+
+
+@admin_router.callback_query(F.data == "a:ch:pause")
+async def cb_a_ch_pause(callback: CallbackQuery, state: FSMContext) -> None:
+    rows = await list_channels()
+    active = [r for r in rows if not int(_row_get(r, "is_paused", 0) or 0)]
+    if not active:
+        await callback.answer("Нет активных каналов", show_alert=True)
+        return
+    await callback.answer()
+    text = "Выберите канал для паузы (не будет в проверке подписки):"
+    kb = pause_keyboard(rows, resume=False)
     if isinstance(callback.message, Message):
         try:
-            await callback.message.edit_text(text, link_preview_options=NO_LINK)
+            await callback.message.edit_text(text, reply_markup=kb, link_preview_options=NO_LINK)
+            return
         except TelegramBadRequest:
-            await notify(callback, text)
-    else:
-        await notify(callback, text)
+            pass
+    await notify(callback, text, reply_markup=kb)
+
+
+@admin_router.callback_query(F.data == "a:ch:resume")
+async def cb_a_ch_resume(callback: CallbackQuery, state: FSMContext) -> None:
+    rows = await list_channels()
+    paused = [r for r in rows if int(_row_get(r, "is_paused", 0) or 0)]
+    if not paused:
+        await callback.answer("Нет каналов на паузе", show_alert=True)
+        return
+    await callback.answer()
+    text = "Выберите канал, чтобы снова включить в проверку:"
+    kb = pause_keyboard(rows, resume=True)
+    if isinstance(callback.message, Message):
+        try:
+            await callback.message.edit_text(text, reply_markup=kb, link_preview_options=NO_LINK)
+            return
+        except TelegramBadRequest:
+            pass
+    await notify(callback, text, reply_markup=kb)
+
+
+@admin_router.callback_query(F.data.startswith("a:ch:p:"))
+async def cb_a_ch_do_pause(callback: CallbackQuery, state: FSMContext, bot: Bot) -> None:
+    raw = callback.data.split(":")[-1]
+    if not raw.isdigit():
+        await callback.answer("Не найден", show_alert=True)
+        return
+    name = await set_channel_paused(int(raw), True)
+    if not name:
+        await callback.answer("Не найден", show_alert=True)
+        return
+    await callback.answer(f"Пауза: {name}")
     await show_channels_panel(callback, state, bot)
+
+
+@admin_router.callback_query(F.data.startswith("a:ch:r:"))
+async def cb_a_ch_do_resume(callback: CallbackQuery, state: FSMContext, bot: Bot) -> None:
+    raw = callback.data.split(":")[-1]
+    if not raw.isdigit():
+        await callback.answer("Не найден", show_alert=True)
+        return
+    name = await set_channel_paused(int(raw), False)
+    if not name:
+        await callback.answer("Не найден", show_alert=True)
+        return
+    await callback.answer(f"Включён: {name}")
+    await show_channels_panel(callback, state, bot)
+
+
+@admin_router.callback_query(F.data == "a:flood")
+async def cb_a_flood(callback: CallbackQuery, state: FSMContext) -> None:
+    await state.clear()
+    await callback.answer()
+    text = await flood_panel_text()
+    kb = flood_keyboard()
+    if isinstance(callback.message, Message):
+        try:
+            await callback.message.edit_text(
+                text, reply_markup=kb, parse_mode=ParseMode.HTML, link_preview_options=NO_LINK
+            )
+            await store_panel(state, callback.message)
+            return
+        except TelegramBadRequest:
+            pass
+    await notify(callback, text, reply_markup=kb, parse_mode=ParseMode.HTML)
+
+
+@admin_router.callback_query(F.data == "a:flood:toggle")
+async def cb_a_flood_toggle(callback: CallbackQuery, state: FSMContext) -> None:
+    cfg = await get_flood_settings()
+    new_val = "0" if cfg["flood_enabled"] else "1"
+    await meta_set("flood_enabled", new_val)
+    await callback.answer("Сохранено")
+    await cb_a_flood(callback, state)
+
+
+@admin_router.callback_query(F.data.startswith("a:flood:e:"))
+async def cb_a_flood_edit(callback: CallbackQuery, state: FSMContext) -> None:
+    key = callback.data.split(":", 2)[-1]
+    if key not in _FLOOD_DEFAULTS:
+        await callback.answer("Неизвестный параметр", show_alert=True)
+        return
+    await state.set_state(AdminStates.wait_flood_value)
+    await state.update_data(flood_edit_key=key)
+    await callback.answer()
+    await notify(
+        callback,
+        f"Введите новое целое значение для {key}.\nОтмена — /cancel",
+    )
+
+
+@admin_router.message(AdminStates.wait_flood_value, F.text, ~F.text.startswith("/"))
+async def on_flood_value(message: Message, state: FSMContext, bot: Bot) -> None:
+    raw = (message.text or "").strip()
+    if not raw.isdigit():
+        await message.answer("Нужно целое число ≥ 0.")
+        return
+    data = await state.get_data()
+    key = data.get("flood_edit_key")
+    if not key:
+        await state.clear()
+        return
+    await meta_set(str(key), str(int(raw)))
+    await state.clear()
+    await message.answer(f"Сохранено: {key} = {int(raw)}")
+    text = await flood_panel_text()
+    await message.answer(
+        text, reply_markup=flood_keyboard(), parse_mode=ParseMode.HTML, link_preview_options=NO_LINK
+    )
+
+
+@admin_router.callback_query(F.data == "a:exportdb")
+async def cb_a_export_db(callback: CallbackQuery, bot: Bot) -> None:
+    await callback.answer("Готовлю экспорт…")
+    try:
+        data, filename = await export_database_file()
+        await bot.send_document(
+            callback.from_user.id,
+            BufferedInputFile(data, filename=filename),
+            caption="💾 Экспорт базы AmsterBOT",
+        )
+    except Exception as exc:
+        logger.warning("export db: %s", exc)
+        await notify(callback, f"Не удалось выгрузить БД: {exc}")
 
 
 @admin_router.callback_query(F.data == "a:sub:add")
@@ -3379,44 +4074,8 @@ async def cb_a_sub_add(callback: CallbackQuery, state: FSMContext) -> None:
     await notify(callback, text, reply_markup=kb)
 
 
-@admin_router.callback_query(F.data == "a:sub:del")
-async def cb_a_sub_del(callback: CallbackQuery, state: FSMContext) -> None:
-    await state.set_state(AdminStates.wait_sub_del)
-    await callback.answer()
-    text = "Отправьте @username или ID субадмина для удаления.\nОтмена — /cancel"
-    kb = InlineKeyboardMarkup(
-        inline_keyboard=[[InlineKeyboardButton(text="« Назад", callback_data="a:subs")]]
-    )
-    if isinstance(callback.message, Message):
-        try:
-            await callback.message.edit_text(text, reply_markup=kb, link_preview_options=NO_LINK)
-            await store_panel(state, callback.message)
-            return
-        except TelegramBadRequest:
-            pass
-    await notify(callback, text, reply_markup=kb)
-
-
-@admin_router.callback_query(F.data == "a:sub:lim")
-async def cb_a_sub_lim(callback: CallbackQuery, state: FSMContext) -> None:
-    await state.set_state(AdminStates.wait_sub_limit_user)
-    await callback.answer()
-    text = "Кому поставить лимит? Пришлите @username или ID.\nОтмена — /cancel"
-    kb = InlineKeyboardMarkup(
-        inline_keyboard=[[InlineKeyboardButton(text="« Назад", callback_data="a:subs")]]
-    )
-    if isinstance(callback.message, Message):
-        try:
-            await callback.message.edit_text(text, reply_markup=kb, link_preview_options=NO_LINK)
-            await store_panel(state, callback.message)
-            return
-        except TelegramBadRequest:
-            pass
-    await notify(callback, text, reply_markup=kb)
-
-
 @admin_router.callback_query(F.data.startswith("a:sub:i:"))
-async def cb_a_sub_info(callback: CallbackQuery) -> None:
+async def cb_a_sub_info(callback: CallbackQuery, state: FSMContext) -> None:
     raw = callback.data.split(":")[-1]
     if not raw.isdigit():
         await callback.answer("Не найден", show_alert=True)
@@ -3430,7 +4089,60 @@ async def cb_a_sub_info(callback: CallbackQuery) -> None:
     limit = int(_row_get(row, "file_limit", 0) or 0)
     used = int(_row_get(row, "files_count", 0) or 0)
     lim = "∞" if limit <= 0 else str(limit)
-    await callback.answer(f"{label}: {used}/{lim}", show_alert=True)
+    await callback.answer()
+    text = f"Субадмин {label}\nФайлы: {used}/{lim}"
+    kb = subadmin_manage_keyboard(int(raw))
+    if isinstance(callback.message, Message):
+        try:
+            await callback.message.edit_text(text, reply_markup=kb, link_preview_options=NO_LINK)
+            await store_panel(state, callback.message)
+            return
+        except TelegramBadRequest:
+            pass
+    await notify(callback, text, reply_markup=kb)
+
+
+@admin_router.callback_query(F.data.startswith("a:sub:d:"))
+async def cb_a_sub_delete_uid(callback: CallbackQuery, state: FSMContext, bot: Bot) -> None:
+    raw = callback.data.split(":")[-1]
+    if not raw.isdigit():
+        await callback.answer("Не найден", show_alert=True)
+        return
+    uid = int(raw)
+    if await delete_sub_admin(uid):
+        await callback.answer("Удалён")
+    else:
+        await callback.answer("Не субадмин", show_alert=True)
+    await show_subadmins_panel(callback, state, bot)
+
+
+@admin_router.callback_query(F.data.startswith("a:sub:l:"))
+async def cb_a_sub_limit_uid(callback: CallbackQuery, state: FSMContext) -> None:
+    raw = callback.data.split(":")[-1]
+    if not raw.isdigit():
+        await callback.answer("Не найден", show_alert=True)
+        return
+    uid = int(raw)
+    row = await get_sub_admin(uid)
+    if row is None:
+        await callback.answer("Не найден", show_alert=True)
+        return
+    uname = _row_get(row, "username")
+    label = f"@{uname}" if uname else f"id {uid}"
+    await state.update_data(pending_sub_uid=uid, pending_sub_label=label)
+    await state.set_state(AdminStates.wait_sub_limit_value)
+    await callback.answer()
+    text = f"Лимит для {label}.\nПришлите число (0 = без лимита)."
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[[InlineKeyboardButton(text="« Назад", callback_data=f"a:sub:i:{uid}")]]
+    )
+    if isinstance(callback.message, Message):
+        try:
+            await callback.message.edit_text(text, reply_markup=kb, link_preview_options=NO_LINK)
+            return
+        except TelegramBadRequest:
+            pass
+    await notify(callback, text, reply_markup=kb)
 
 
 # --- legacy callback aliases ---
@@ -3472,7 +4184,9 @@ async def _subadmin_append_pending_channel(
     bot: Bot,
     channel: str,
     goal: int | None,
+    button_title: str | None = None,
 ) -> None:
+    await clear_channel_join_history(channel)
     created, err = await create_amster_invite(bot, channel)
     if created is None:
         if isinstance(event, CallbackQuery):
@@ -3484,6 +4198,7 @@ async def _subadmin_append_pending_channel(
     baseline = await get_chat_member_count_safe(bot, channel)
     data = await state.get_data()
     pending = list(data.get("pending_channels") or [])
+    uid = event.from_user.id if event.from_user else None
     pending.append(
         {
             "channel_id": channel,
@@ -3491,6 +4206,9 @@ async def _subadmin_append_pending_channel(
             "subscriber_goal": goal,
             "joined_count": 0,
             "members_baseline": baseline,
+            "button_title": button_title,
+            "added_by": uid,
+            "is_paused": 0,
         }
     )
     await state.update_data(pending_channels=pending, pending_channel=None)
@@ -3758,7 +4476,38 @@ async def cb_sa_goal_u(callback: CallbackQuery, state: FSMContext, bot: Bot) -> 
         await callback.answer("Нет канала", show_alert=True)
         return
     await callback.answer("Без лимита")
-    await _subadmin_append_pending_channel(callback, state, bot, str(channel), None)
+    await state.update_data(pending_goal=None)
+    await state.set_state(SubAdminStates.add_channel_title)
+    text = f"Канал {channel}.\nОтправьте название кнопки или «Имя канала»."
+    kb = title_keyboard("sa:addch")
+    if isinstance(callback.message, Message):
+        try:
+            await callback.message.edit_text(
+                text, reply_markup=kb, link_preview_options=NO_LINK
+            )
+            await store_panel(state, callback.message)
+            return
+        except TelegramBadRequest:
+            pass
+    await notify(callback, text, reply_markup=kb)
+
+
+@subadmin_router.callback_query(F.data == "a:title:default")
+async def cb_sa_title_default(callback: CallbackQuery, state: FSMContext, bot: Bot) -> None:
+    data = await state.get_data()
+    if data.get("channel_scope") != "subadmin":
+        await callback.answer()
+        return
+    channel = data.get("pending_channel")
+    goal = data.get("pending_goal")
+    if not channel:
+        await callback.answer("Нет канала", show_alert=True)
+        return
+    await callback.answer("Имя канала")
+    goal_n = int(goal) if isinstance(goal, int) else None
+    await _subadmin_append_pending_channel(
+        callback, state, bot, str(channel), goal_n, button_title=None
+    )
 
 
 async def _subadmin_begin_upload(
@@ -3837,8 +4586,27 @@ async def sub_admin_file(message: Message, state: FSMContext, bot: Bot) -> None:
 @subadmin_router.message(SubAdminStates.add_channel, F.text, ~F.text.startswith("/"))
 @subadmin_router.message(SubAdminStates.add_channel_resolve)
 @subadmin_router.message(SubAdminStates.add_channel_goal, F.text, ~F.text.startswith("/"))
+@subadmin_router.message(SubAdminStates.add_channel_title, F.text, ~F.text.startswith("/"))
 async def sub_channel_flow(message: Message, state: FSMContext, bot: Bot) -> None:
     current = await state.get_state()
+    if current == SubAdminStates.add_channel_title.state:
+        title = (message.text or "").strip()
+        if not title:
+            await message.answer("Пришлите название или нажмите «Имя канала».")
+            return
+        if len(title) > 60:
+            title = title[:60]
+        data = await state.get_data()
+        channel = data.get("pending_channel")
+        goal = data.get("pending_goal")
+        if not channel:
+            await message.answer("Начните заново.")
+            return
+        goal_n = int(goal) if isinstance(goal, int) else None
+        await _subadmin_append_pending_channel(
+            message, state, bot, str(channel), goal_n, button_title=title
+        )
+        return
     if current == SubAdminStates.add_channel_goal.state:
         ok, goal, err = _parse_goal_text(message.text or "")
         if not ok:
@@ -3849,7 +4617,12 @@ async def sub_channel_flow(message: Message, state: FSMContext, bot: Bot) -> Non
         if not channel:
             await message.answer("Начните добавление канала заново.")
             return
-        await _subadmin_append_pending_channel(message, state, bot, str(channel), goal)
+        await state.update_data(pending_goal=goal, channel_scope="subadmin")
+        await state.set_state(SubAdminStates.add_channel_title)
+        await message.answer(
+            f"Канал {channel}.\nОтправьте название кнопки или нажмите «Имя канала».",
+            reply_markup=title_keyboard("sa:addch"),
+        )
         return
 
     if current == SubAdminStates.add_channel_resolve.state:
