@@ -1366,14 +1366,15 @@ async def notify_channel_completed(
         f"Канал «{name}» ({link}) достиг {joined}/{goal} подписчиков "
         f"и удалён из списка."
     )
-    targets: set[int] = set(ADMIN_IDS)
-    if added_by:
-        targets.add(int(added_by))
-    for uid in targets:
-        try:
-            await bot.send_message(uid, text, link_preview_options=NO_LINK)
-        except Exception as exc:
-            logger.warning("notify complete → %s: %s", uid, exc)
+    # Только тому, кто добавил задание (канал), не всем админам.
+    if not added_by:
+        logger.info("notify complete: нет added_by для %s — пропуск", channel_id)
+        return
+    uid = int(added_by)
+    try:
+        await bot.send_message(uid, text, link_preview_options=NO_LINK)
+    except Exception as exc:
+        logger.warning("notify complete → %s: %s", uid, exc)
 
 
 async def refresh_channel_joined(
@@ -2373,7 +2374,9 @@ async def subadmin_home_text(user_id: int) -> str:
             limit_line += " (лимит достигнут, обратитесь к главному админу)"
     return (
         "Вы — партнёр канала AmsterCheats.\n"
-        f"{limit_line}"
+        f"{limit_line}\n\n"
+        "📁 Просто пришлите файл / фото / видео / текст — бот создаст ссылку.\n"
+        "📢 Каналы для всех ваших файлов — в разделе ниже."
     )
 
 
@@ -2527,32 +2530,23 @@ def admin_channels_keyboard(
     back_cb: str = "a:home",
     prefix: str = "a",
 ) -> InlineKeyboardMarkup:
-    buttons: list[list[InlineKeyboardButton]] = [
-        [
-            InlineKeyboardButton(text="➕ Добавить", callback_data=f"{prefix}:ch:add"),
-            InlineKeyboardButton(text="🗑 Удалить", callback_data=f"{prefix}:ch:del"),
-        ],
-        [
-            InlineKeyboardButton(text="⏸ Пауза", callback_data=f"{prefix}:ch:pause"),
-            InlineKeyboardButton(text="▶️ Включить", callback_data=f"{prefix}:ch:resume"),
-        ],
-    ]
-    ch_btns: list[InlineKeyboardButton] = []
-    for row in rows[:25]:
-        paused = int(_row_get(row, "is_paused", 0) or 0)
-        title = _row_get(row, "button_title") or row["channel_id"]
-        mark = "⏸ " if paused else ""
-        label = f"{mark}{title}"
-        if len(label) > 64:
-            label = label[:61] + "..."
-        ch_btns.append(
-            InlineKeyboardButton(
-                text=label, callback_data=f"{prefix}:ch:m:{row['id']}"
-            )
-        )
-    buttons.extend(_chunk_buttons(ch_btns, 1))
-    buttons.append([InlineKeyboardButton(text="« Назад", callback_data=back_cb)])
-    return InlineKeyboardMarkup(inline_keyboard=buttons)
+    del rows  # список каналов только в тексте панели
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="➕ Добавить", callback_data=f"{prefix}:ch:add"),
+                InlineKeyboardButton(text="🗑 Удалить", callback_data=f"{prefix}:ch:del"),
+            ],
+            [
+                InlineKeyboardButton(text="⏸ Пауза", callback_data=f"{prefix}:ch:pause"),
+                InlineKeyboardButton(text="▶️ Включить", callback_data=f"{prefix}:ch:resume"),
+            ],
+            [
+                InlineKeyboardButton(text="✏️ Изменить", callback_data=f"{prefix}:ch:edit"),
+            ],
+            [InlineKeyboardButton(text="« Назад", callback_data=back_cb)],
+        ]
+    )
 
 
 def channel_manage_keyboard(channel_pk: int, *, prefix: str = "a", paused: bool = False) -> InlineKeyboardMarkup:
@@ -2639,10 +2633,7 @@ def title_keyboard(back_cb: str = "a:chs") -> InlineKeyboardMarkup:
 def subadmin_home_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
-            [
-                InlineKeyboardButton(text="📁 Добавить файл", callback_data="sa:addfile"),
-                InlineKeyboardButton(text="📢 Каналы", callback_data="sa:chs"),
-            ]
+            [InlineKeyboardButton(text="📢 Каналы", callback_data="sa:chs")],
         ]
     )
 
@@ -2672,7 +2663,8 @@ def pause_keyboard(
         if not resume and paused:
             continue
         mark = "▶️ " if resume else "⏸ "
-        label = f"{mark}{row['channel_id']}"
+        title = _row_get(row, "button_title") or row["channel_id"]
+        label = f"{mark}{title}"
         if len(label) > 64:
             label = label[:61] + "..."
         cb = f"{prefix}:ch:r:{row['id']}" if resume else f"{prefix}:ch:p:{row['id']}"
@@ -2689,7 +2681,8 @@ def delete_keyboard(
 ) -> InlineKeyboardMarkup:
     buttons: list[InlineKeyboardButton] = []
     for row in rows:
-        label = f"🗑 {row['channel_id']}"
+        title = _row_get(row, "button_title") or row["channel_id"]
+        label = f"🗑 {title}"
         if len(label) > 64:
             label = label[:61] + "..."
         buttons.append(
@@ -2700,37 +2693,40 @@ def delete_keyboard(
     return InlineKeyboardMarkup(inline_keyboard=rows_kb)
 
 
+def edit_goal_keyboard(
+    rows: list[sqlite3.Row],
+    *,
+    prefix: str = "a",
+) -> InlineKeyboardMarkup:
+    buttons: list[InlineKeyboardButton] = []
+    for row in rows:
+        title = _row_get(row, "button_title") or row["channel_id"]
+        label = f"✏️ {title}"
+        if len(label) > 64:
+            label = label[:61] + "..."
+        buttons.append(
+            InlineKeyboardButton(text=label, callback_data=f"{prefix}:ch:edit:{row['id']}")
+        )
+    rows_kb = _chunk_buttons(buttons, 1)
+    rows_kb.append([InlineKeyboardButton(text="« Назад", callback_data=f"{prefix}:chs")])
+    return InlineKeyboardMarkup(inline_keyboard=rows_kb)
+
+
 async def flood_panel_text() -> str:
     cfg = await get_flood_settings()
-    on = "вкл" if cfg["flood_enabled"] else "выкл"
+    on = "включён" if cfg["flood_enabled"] else "выключен"
     return (
-        "🛡 Антифлуд / защита от перегрузки\n\n"
-        f"Статус: <b>{on}</b>\n"
-        f"Юзер: макс {cfg['flood_user_max']} сообщ. / {cfg['flood_user_window']} сек → "
-        f"игнор {cfg['flood_user_ban']} сек\n"
-        f"Глобально: макс {cfg['flood_global_max']} запросов / "
-        f"{cfg['flood_global_window']} сек\n\n"
-        "Нажмите параметр, чтобы изменить число."
+        "🛡 Антифлуд\n\n"
+        f"Статус: <b>{on}</b>\n\n"
+        "Защита работает автоматически.\n"
+        "Можно только включить или выключить."
     )
 
 
 def flood_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
-            [
-                InlineKeyboardButton(text="🔌 Вкл/Выкл", callback_data="a:flood:toggle"),
-            ],
-            [
-                InlineKeyboardButton(text="👤 Макс/юзер", callback_data="a:flood:e:flood_user_max"),
-                InlineKeyboardButton(text="⏱ Окно юзера", callback_data="a:flood:e:flood_user_window"),
-            ],
-            [
-                InlineKeyboardButton(text="🚫 Бан сек", callback_data="a:flood:e:flood_user_ban"),
-                InlineKeyboardButton(text="🌍 Глоб.макс", callback_data="a:flood:e:flood_global_max"),
-            ],
-            [
-                InlineKeyboardButton(text="🌐 Глоб.окно", callback_data="a:flood:e:flood_global_window"),
-            ],
+            [InlineKeyboardButton(text="🔌 Вкл / Выкл", callback_data="a:flood:toggle")],
             [InlineKeyboardButton(text="« Назад", callback_data="a:home")],
         ]
     )
@@ -4237,6 +4233,24 @@ async def cb_a_ch_manage(callback: CallbackQuery, state: FSMContext, bot: Bot) -
     await notify(callback, text, reply_markup=kb)
 
 
+@admin_router.callback_query(F.data == "a:ch:edit")
+async def cb_a_ch_edit_pick(callback: CallbackQuery, state: FSMContext) -> None:
+    rows = await list_channels()
+    if not rows:
+        await callback.answer("Дополнительных каналов нет.", show_alert=True)
+        return
+    await callback.answer()
+    text = "Выберите канал, чтобы изменить число подписок:"
+    kb = edit_goal_keyboard(rows, prefix="a")
+    if isinstance(callback.message, Message):
+        try:
+            await callback.message.edit_text(text, reply_markup=kb, link_preview_options=NO_LINK)
+            return
+        except TelegramBadRequest:
+            pass
+    await notify(callback, text, reply_markup=kb)
+
+
 @admin_router.callback_query(F.data.startswith("a:ch:edit:"))
 async def cb_a_ch_edit(callback: CallbackQuery, state: FSMContext) -> None:
     raw_id = callback.data.split(":")[-1]
@@ -4251,7 +4265,7 @@ async def cb_a_ch_edit(callback: CallbackQuery, state: FSMContext) -> None:
         "✏️ Новое число подписчиков (или «безлимит» / 0).\nОтмена — /cancel",
         reply_markup=InlineKeyboardMarkup(
             inline_keyboard=[
-                [InlineKeyboardButton(text="« Назад", callback_data=f"a:ch:m:{raw_id}")]
+                [InlineKeyboardButton(text="« Назад", callback_data="a:ch:edit")]
             ]
         ),
     )
@@ -4446,38 +4460,9 @@ async def cb_a_flood_toggle(callback: CallbackQuery, state: FSMContext) -> None:
 
 
 @admin_router.callback_query(F.data.startswith("a:flood:e:"))
-async def cb_a_flood_edit(callback: CallbackQuery, state: FSMContext) -> None:
-    key = callback.data.removeprefix("a:flood:e:")
-    if key not in _FLOOD_DEFAULTS:
-        await callback.answer("Неизвестный параметр", show_alert=True)
-        return
-    await state.set_state(AdminStates.wait_flood_value)
-    await state.update_data(flood_edit_key=key)
-    await callback.answer()
-    await notify(
-        callback,
-        f"Введите новое целое значение для {key}.\nОтмена — /cancel",
-    )
-
-
-@admin_router.message(AdminStates.wait_flood_value, F.text, ~F.text.startswith("/"))
-async def on_flood_value(message: Message, state: FSMContext, bot: Bot) -> None:
-    raw = (message.text or "").strip()
-    if not raw.isdigit():
-        await message.answer("Нужно целое число ≥ 0.")
-        return
-    data = await state.get_data()
-    key = data.get("flood_edit_key")
-    if not key:
-        await state.clear()
-        return
-    await meta_set(str(key), str(int(raw)))
-    await state.clear()
-    await message.answer(f"Сохранено: {key} = {int(raw)}")
-    text = await flood_panel_text()
-    await message.answer(
-        text, reply_markup=flood_keyboard(), parse_mode=ParseMode.HTML, link_preview_options=NO_LINK
-    )
+async def cb_a_flood_edit_legacy(callback: CallbackQuery, state: FSMContext) -> None:
+    await callback.answer("Параметры фиксированы — только вкл/выкл.", show_alert=True)
+    await cb_a_flood(callback, state)
 
 
 @admin_router.callback_query(F.data == "a:exportdb")
@@ -5024,6 +5009,24 @@ async def cb_sa_ch_manage(callback: CallbackQuery, state: FSMContext, bot: Bot) 
     await notify(callback, text, reply_markup=kb)
 
 
+@subadmin_router.callback_query(F.data == "sa:ch:edit")
+async def cb_sa_ch_edit_pick(callback: CallbackQuery, state: FSMContext) -> None:
+    rows = await list_channels(callback.from_user.id)
+    if not rows:
+        await callback.answer("Дополнительных каналов нет.", show_alert=True)
+        return
+    await callback.answer()
+    text = "Выберите канал, чтобы изменить число подписок:"
+    kb = edit_goal_keyboard(rows, prefix="sa")
+    if isinstance(callback.message, Message):
+        try:
+            await callback.message.edit_text(text, reply_markup=kb, link_preview_options=NO_LINK)
+            return
+        except TelegramBadRequest:
+            pass
+    await notify(callback, text, reply_markup=kb)
+
+
 @subadmin_router.callback_query(F.data.startswith("sa:ch:edit:"))
 async def cb_sa_ch_edit(callback: CallbackQuery, state: FSMContext) -> None:
     raw_id = callback.data.split(":")[-1]
@@ -5046,7 +5049,7 @@ async def cb_sa_ch_edit(callback: CallbackQuery, state: FSMContext) -> None:
         "✏️ Новое число подписчиков (или «безлимит» / 0).\nОтмена — /cancel",
         reply_markup=InlineKeyboardMarkup(
             inline_keyboard=[
-                [InlineKeyboardButton(text="« Назад", callback_data=f"sa:ch:m:{raw_id}")]
+                [InlineKeyboardButton(text="« Назад", callback_data="sa:ch:edit")]
             ]
         ),
     )
@@ -5345,8 +5348,8 @@ async def sub_admin_text_or_channels(message: Message, state: FSMContext, bot: B
         return
     await touch_user(message.from_user)
 
-    # Текст-файл только после «Добавить файл» (или в режиме ожидания файла).
-    if current == SubAdminStates.wait_file.state:
+    # Файл добавляется автоматически при отправке в бота (вне FSM каналов).
+    if current in {None, SubAdminStates.wait_file.state}:
         await _subadmin_begin_upload(
             message,
             state,
