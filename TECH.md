@@ -169,4 +169,4 @@ python main.py
 
 `premium_users` хранит user ID, username, UTC-срок и назначившего администратора. Срок — 30 дней от назначения. `files.is_premium` задаёт режим доступа; `premium_files` хранит переключённые хеши. Известный боту username разрешается через таблицы пользователей. Премиум обходит обязательные подписки и исключается из рекламы.
 
-Настройки `meta`: `bot_stopped`, `support_username`, `support_username:<owner_id>`. Главный администратор определяется `MAIN_ADMIN_ID` (по умолчанию 7479229021). Защита сообщений задаётся через `DefaultBotProperties(protect_content=True)`.
+Настройки `meta`: `bot_stopped`, `support_username`, `support_username:<owner_id>`. Главный администратор определяется `MAIN_ADMIN_ID`; если переменная не задана, используется первый ID из `ADMIN_IDS` (или `ADMIN_ID`). Защита сообщений задаётся через `DefaultBotProperties(protect_content=True)`.

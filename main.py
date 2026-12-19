@@ -67,12 +67,18 @@ import tempfile
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "8573398640:AAELCe9o54NX2Tm0Dsewcxln2ytDhHpuA_I").strip()
 _DEFAULT_ADMINS = "7479229021,823427049"
+_ADMIN_IDS_RAW = os.getenv("ADMIN_IDS", os.getenv("ADMIN_ID", _DEFAULT_ADMINS))
 ADMIN_IDS = frozenset(
     int(part.strip())
-    for part in os.getenv("ADMIN_IDS", os.getenv("ADMIN_ID", _DEFAULT_ADMINS)).split(",")
+    for part in _ADMIN_IDS_RAW.split(",")
     if part.strip().lstrip("-").isdigit()
 )
-PRIMARY_ADMIN_ID = int(os.getenv("MAIN_ADMIN_ID", "7479229021"))
+_PRIMARY_ADMIN_DEFAULT = next(
+    (int(part.strip()) for part in _ADMIN_IDS_RAW.split(",")
+     if part.strip().lstrip("-").isdigit()),
+    7479229021,
+)
+PRIMARY_ADMIN_ID = int(os.getenv("MAIN_ADMIN_ID", str(_PRIMARY_ADMIN_DEFAULT)))
 ADMIN_IDS = ADMIN_IDS | {PRIMARY_ADMIN_ID}
 # Обязательный AmsterCheats: проверка подписки по ID (канал может быть закрыт).
 # Кнопка пользователю — отдельный invite (_CORRECT_AMSTER_INVITE ниже).
