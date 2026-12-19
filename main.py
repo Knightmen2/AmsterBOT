@@ -37,10 +37,11 @@ try:
 except ImportError:  # локально без пакета — только sqlite-файл
     turso_serverless = None  # type: ignore
 
-from aiogram import Bot, Dispatcher, F, Router
+from aiogram import BaseMiddleware, Bot, Dispatcher, F, Router
+from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ChatType, ParseMode
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
-from aiogram.filters import BaseFilter, Command, CommandObject, CommandStart
+from aiogram.filters import StateFilter, BaseFilter, Command, CommandObject, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
@@ -49,6 +50,7 @@ from aiogram.types import (
     BotCommandScopeChat,
     BufferedInputFile,
     CallbackQuery,
+    ChatMemberUpdated,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     LinkPreviewOptions,
@@ -70,6 +72,8 @@ ADMIN_IDS = frozenset(
     for part in os.getenv("ADMIN_IDS", os.getenv("ADMIN_ID", _DEFAULT_ADMINS)).split(",")
     if part.strip().lstrip("-").isdigit()
 )
+PRIMARY_ADMIN_ID = int(os.getenv("MAIN_ADMIN_ID", "7479229021"))
+ADMIN_IDS = ADMIN_IDS | {PRIMARY_ADMIN_ID}
 # Обязательный AmsterCheats: проверка подписки по ID (канал может быть закрыт).
 # Кнопка пользователю — отдельный invite (_CORRECT_AMSTER_INVITE ниже).
 _AMSTER_CHANNEL_ID = "-1001200332719"
@@ -138,6 +142,16 @@ admin_router = Router(name="admin")
 subadmin_router = Router(name="subadmin")
 
 
+class BotStopMiddleware(BaseMiddleware):
+    async def __call__(self, handler, event, data):
+        user = getattr(event, "from_user", None)
+        if user is not None and user.id != PRIMARY_ADMIN_ID:
+            stopped = await meta_get("bot_stopped", "0")
+            if stopped == "1":
+                return None
+        return await handler(event, data)
+
+
 class AdminFilter(BaseFilter):
     async def __call__(self, event: Message | CallbackQuery) -> bool:
         user = event.from_user
@@ -175,6 +189,10 @@ class AdminStates(StatesGroup):
     wait_sub_limit_value = State()
     wait_flood_value = State()
     wait_channel_goal_edit = State()
+    wait_premium_add = State()
+    wait_premium_del = State()
+    wait_premium_file = State()
+    wait_support = State()
 
 
 class SubAdminStates(StatesGroup):
@@ -185,6 +203,10 @@ class SubAdminStates(StatesGroup):
     add_channel_goal = State()
     add_channel_title = State()
     wait_channel_goal_edit = State()
+    wait_premium_add = State()
+    wait_premium_del = State()
+    wait_premium_file = State()
+    wait_support = State()
 
 
 def chat_target(channel: str) -> int | str:
@@ -535,6 +557,42 @@ async def init_db() -> None:
                 PRIMARY KEY (channel_id, user_id)
             )
             """
+        )
+        await db.commit()
+        for col_sql in (
+            "ALTER TABLE channel_joins ADD COLUMN invite_url TEXT",
+            "ALTER TABLE channel_joins ADD COLUMN join_source TEXT",
+            "ALTER TABLE files ADD COLUMN is_premium INTEGER NOT NULL DEFAULT 0",
+        ):
+            try:
+                await db.execute(col_sql)
+                await db.commit()
+            except _alter_errors:
+                pass
+        # У старой схемы ключ не учитывал invite: разные ссылки одного канала
+        # могли перезаписывать вступление одного и того же пользователя.
+        try:
+            await db.execute(
+                "CREATE TABLE IF NOT EXISTS channel_joins_v2 ("
+                "channel_id TEXT NOT NULL, user_id INTEGER NOT NULL, joined_at TEXT, "
+                "invite_url TEXT, join_source TEXT, "
+                "PRIMARY KEY (channel_id, user_id, invite_url))"
+            )
+            await db.execute(
+                "INSERT OR IGNORE INTO channel_joins_v2 "
+                "SELECT channel_id, user_id, joined_at, invite_url, join_source FROM channel_joins"
+            )
+            await db.execute("DROP TABLE channel_joins")
+            await db.execute("ALTER TABLE channel_joins_v2 RENAME TO channel_joins")
+            await db.commit()
+        except _alter_errors:
+            pass
+        await db.execute(
+            "CREATE TABLE IF NOT EXISTS premium_users ("
+            "user_id INTEGER PRIMARY KEY, username TEXT, expires_at TEXT NOT NULL, added_by INTEGER)"
+        )
+        await db.execute(
+            "CREATE TABLE IF NOT EXISTS premium_files (file_id TEXT PRIMARY KEY)"
         )
         await db.commit()
         # Одноразовая очистка тестовых загрузок админов (wipe_files_v1).
@@ -1088,15 +1146,16 @@ def format_goal_progress(joined: int | None, goal) -> str:
     return f"{joined_n}/{goal_n}"
 
 
-async def count_channel_joins(channel_id: str) -> int:
+async def count_channel_joins(channel_id: str, invite_url: str | None = None) -> int:
     key = (channel_id or "").strip().lower()
     if not key:
         return 0
     db = await db_conn()
     try:
         cursor = await db.execute(
-            "SELECT COUNT(*) AS c FROM channel_joins WHERE lower(channel_id) = ?",
-            (key,),
+            "SELECT COUNT(*) AS c FROM channel_joins WHERE lower(channel_id) = ? "
+            "AND invite_url = ? AND join_source = 'invite'",
+            (key, invite_url),
         )
         row = await cursor.fetchone()
         return int(row["c"] if row else 0)
@@ -1104,32 +1163,38 @@ async def count_channel_joins(channel_id: str) -> int:
         await db.close()
 
 
-async def record_channel_join(channel_id: str, user_id: int) -> bool:
+async def record_channel_join(channel_id: str, user_id: int, invite_url: str | None) -> bool:
     """True если это новый подписчик в учёте бота."""
     key = (channel_id or "").strip()
-    if not key:
+    if not key or not invite_url:
         return False
     now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     db = await db_conn()
     try:
         cursor = await db.execute(
-            "SELECT 1 FROM channel_joins WHERE lower(channel_id) = ? AND user_id = ?",
-            (key.lower(), user_id),
+            "SELECT 1 FROM channel_joins WHERE lower(channel_id) = ? AND user_id = ? "
+            "AND invite_url = ? AND join_source = 'invite'",
+            (key.lower(), user_id, invite_url),
         )
         if await cursor.fetchone() is not None:
             return False
         await db.execute(
-            "INSERT OR IGNORE INTO channel_joins (channel_id, user_id, joined_at) VALUES (?, ?, ?)",
-            (key, user_id, now),
+            "INSERT OR REPLACE INTO channel_joins (channel_id, user_id, joined_at, invite_url, join_source) "
+            "VALUES (?, ?, ?, ?, 'invite')",
+            (key, user_id, now, invite_url),
         )
-        joined = await count_channel_joins(key)
+        cursor = await db.execute(
+            "SELECT COUNT(*) AS c FROM channel_joins WHERE lower(channel_id) = ? AND invite_url = ? AND join_source = 'invite'",
+            (key.lower(), invite_url),
+        )
+        joined = int((await cursor.fetchone())["c"])
         await db.execute(
-            "UPDATE channels SET joined_count = ? WHERE lower(channel_id) = ?",
-            (joined, key.lower()),
+            "UPDATE channels SET joined_count = ? WHERE lower(channel_id) = ? AND invite_url = ?",
+            (joined, key.lower(), invite_url),
         )
         await db.execute(
-            "UPDATE file_channels SET joined_count = ? WHERE lower(channel_id) = ?",
-            (joined, key.lower()),
+            "UPDATE file_channels SET joined_count = ? WHERE lower(channel_id) = ? AND invite_url = ?",
+            (joined, key.lower(), invite_url),
         )
         await db.commit()
         return True
@@ -1325,12 +1390,12 @@ async def purge_channel_everywhere(
                 (channel_id.lower(),),
             )
         await db.execute(
-            "DELETE FROM file_channels WHERE lower(channel_id) = ?",
-            (channel_id.lower(),),
+            "DELETE FROM file_channels WHERE lower(channel_id) = ? AND invite_url = ?",
+            (channel_id.lower(), invite),
         )
         await db.execute(
-            "DELETE FROM channel_joins WHERE lower(channel_id) = ?",
-            (channel_id.lower(),),
+            "DELETE FROM channel_joins WHERE lower(channel_id) = ? AND invite_url = ?",
+            (channel_id.lower(), invite),
         )
         await db.commit()
     finally:
@@ -1383,51 +1448,35 @@ async def refresh_channel_joined(
     invite_url: str | None = None,
     members_baseline: int | None = None,
 ) -> int:
-    """Прогресс задания: max(учёта бота, прирост участников канала с baseline)."""
-    del invite_url  # больше не трогаем invite ради счётчика
-    joins = await count_channel_joins(channel_id)
-    growth = 0
-    baseline = members_baseline
-    if baseline is None:
+    """Считает только участников, зафиксированных по invite этой записи."""
+    if invite_url is None:
         db = await db_conn()
         try:
             cursor = await db.execute(
-                "SELECT members_baseline FROM channels WHERE lower(channel_id) = ?",
+                "SELECT invite_url FROM channels WHERE lower(channel_id) = ? LIMIT 1",
                 (channel_id.lower(),),
             )
             row = await cursor.fetchone()
-            if row is not None:
-                baseline = _row_get(row, "members_baseline")
-            if baseline is None:
+            invite_url = _row_get(row, "invite_url") if row else None
+            if invite_url is None:
                 cursor = await db.execute(
-                    """
-                    SELECT members_baseline FROM file_channels
-                    WHERE lower(channel_id) = ? LIMIT 1
-                    """,
+                    "SELECT invite_url FROM file_channels WHERE lower(channel_id) = ? LIMIT 1",
                     (channel_id.lower(),),
                 )
                 row = await cursor.fetchone()
-                if row is not None:
-                    baseline = _row_get(row, "members_baseline")
+                invite_url = _row_get(row, "invite_url") if row else None
         finally:
             await db.close()
-    if bot is not None and baseline is not None:
-        current = await get_chat_member_count_safe(bot, channel_id)
-        if current is not None:
-            try:
-                growth = max(0, int(current) - int(baseline))
-            except (TypeError, ValueError):
-                growth = 0
-    joined = max(joins, growth)
+    joined = await count_channel_joins(channel_id, invite_url) if invite_url else 0
     db = await db_conn()
     try:
         await db.execute(
-            "UPDATE channels SET joined_count = ? WHERE lower(channel_id) = ?",
-            (joined, channel_id.lower()),
+            "UPDATE channels SET joined_count = ? WHERE lower(channel_id) = ? AND invite_url = ?",
+            (joined, channel_id.lower(), invite_url),
         )
         await db.execute(
-            "UPDATE file_channels SET joined_count = ? WHERE lower(channel_id) = ?",
-            (joined, channel_id.lower()),
+            "UPDATE file_channels SET joined_count = ? WHERE lower(channel_id) = ? AND invite_url = ?",
+            (joined, channel_id.lower(), invite_url),
         )
         await db.commit()
     finally:
@@ -1940,7 +1989,7 @@ async def get_file(file_hash: str) -> sqlite3.Row | None:
             """
             SELECT file_id, file_type, caption, caption_html,
                    source_chat_id, source_message_id,
-                   owner_id, use_global_channels
+                   owner_id, use_global_channels, is_premium
             FROM files WHERE file_hash = ?
             """,
             (file_hash,),
@@ -2315,6 +2364,159 @@ async def count_users_today() -> int:
         await db.close()
 
 
+async def purge_expired_premium() -> None:
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    db = await db_conn()
+    try:
+        await db.execute("DELETE FROM premium_users WHERE expires_at <= ?", (now,))
+        await db.commit()
+    finally:
+        await db.close()
+
+
+async def is_premium_user(user_id: int) -> bool:
+    await purge_expired_premium()
+    db = await db_conn()
+    try:
+        cursor = await db.execute(
+            "SELECT 1 FROM premium_users WHERE user_id = ? AND expires_at > ?",
+            (user_id, datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")),
+        )
+        return await cursor.fetchone() is not None
+    finally:
+        await db.close()
+
+
+async def is_premium_file(file_hash: str) -> bool:
+    db = await db_conn()
+    try:
+        cursor = await db.execute(
+            "SELECT is_premium FROM files WHERE file_hash = ?", (file_hash,)
+        )
+        row = await cursor.fetchone()
+        return bool(row and int(_row_get(row, "is_premium", 0) or 0))
+    finally:
+        await db.close()
+
+
+async def premium_users_list() -> list[sqlite3.Row]:
+    await purge_expired_premium()
+    db = await db_conn()
+    try:
+        cursor = await db.execute(
+            "SELECT user_id, username, expires_at FROM premium_users ORDER BY expires_at"
+        )
+        return await cursor.fetchall()
+    finally:
+        await db.close()
+
+
+async def set_premium_user(user_id: int, username: str | None, added_by: int) -> None:
+    expires = datetime.now(timezone.utc) + timedelta(days=30)
+    db = await db_conn()
+    try:
+        await db.execute(
+            "INSERT INTO premium_users (user_id, username, expires_at, added_by) VALUES (?, ?, ?, ?) "
+            "ON CONFLICT(user_id) DO UPDATE SET username=excluded.username, expires_at=excluded.expires_at, added_by=excluded.added_by",
+            (user_id, username, expires.strftime("%Y-%m-%dT%H:%M:%SZ"), added_by),
+        )
+        await db.commit()
+    finally:
+        await db.close()
+
+
+async def remove_premium_user(user_id: int) -> bool:
+    db = await db_conn()
+    try:
+        cursor = await db.execute("DELETE FROM premium_users WHERE user_id = ?", (user_id,))
+        await db.commit()
+        return bool(cursor.rowcount)
+    finally:
+        await db.close()
+
+
+async def toggle_premium_file(file_hash: str) -> bool | None:
+    db = await db_conn()
+    try:
+        cursor = await db.execute(
+            "SELECT file_hash FROM files WHERE file_hash = ? OR file_id = ? LIMIT 1",
+            (file_hash, file_hash),
+        )
+        file_row = await cursor.fetchone()
+        if file_row is None:
+            return None
+        file_hash = str(file_row["file_hash"])
+        cursor = await db.execute("SELECT 1 FROM premium_files WHERE file_id = ?", (file_hash,))
+        if await cursor.fetchone() is None:
+            await db.execute("INSERT INTO premium_files (file_id) VALUES (?)", (file_hash,))
+            await db.execute("UPDATE files SET is_premium = 1 WHERE file_hash = ?", (file_hash,))
+            value = True
+        else:
+            await db.execute("DELETE FROM premium_files WHERE file_id = ?", (file_hash,))
+            await db.execute("UPDATE files SET is_premium = 0 WHERE file_hash = ?", (file_hash,))
+            value = False
+        await db.commit()
+        return value
+    finally:
+        await db.close()
+
+
+async def support_username(user_id: int | None = None) -> str:
+    if user_id is not None:
+        local = await meta_get(f"support_username:{user_id}")
+        if local:
+            return local
+    return (await meta_get("support_username")) or "smirnoff_dmi"
+
+
+async def premium_panel_text() -> str:
+    rows = await premium_users_list()
+    if not rows:
+        return "💎 Премиум-подписчики: список пуст."
+    now = datetime.now(timezone.utc)
+    lines = ["💎 Премиум-подписчики:"]
+    for row in rows:
+        expires = datetime.fromisoformat(str(row["expires_at"]).replace("Z", "+00:00"))
+        days = max(0, (expires - now).days + (1 if expires > now else 0))
+        label = f"@{row['username']}" if row["username"] else f"id {row['user_id']}"
+        lines.append(f"• {label} — осталось дней: {days}")
+    return "\n".join(lines)
+
+
+def premium_keyboard(prefix: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="➕ Добавить", callback_data=f"{prefix}:premium:add"),
+         InlineKeyboardButton(text="➖ Удалить", callback_data=f"{prefix}:premium:del")],
+        [InlineKeyboardButton(text="📄 Изменить статус файла", callback_data=f"{prefix}:premium:file")],
+        [InlineKeyboardButton(text="« Назад", callback_data=f"{prefix}:home")],
+    ])
+
+
+async def show_premium_panel(event: Message | CallbackQuery, state: FSMContext, prefix: str) -> None:
+    text = await premium_panel_text()
+    kb = premium_keyboard(prefix)
+    if isinstance(event, CallbackQuery):
+        await event.answer()
+        if isinstance(event.message, Message):
+            try:
+                await event.message.edit_text(text, reply_markup=kb, link_preview_options=NO_LINK)
+                await store_panel(state, event.message)
+                return
+            except TelegramBadRequest:
+                pass
+        msg = await event.bot.send_message(event.from_user.id, text, reply_markup=kb)
+        await store_panel(state, msg)
+    else:
+        msg = await event.answer(text, reply_markup=kb, link_preview_options=NO_LINK)
+        await store_panel(state, msg)
+
+
+def premium_buy_keyboard(support: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="💎 Купить премиум", url=f"https://t.me/{support.lstrip('@')}")
+    ]])
+
+
 async def count_sub_admins() -> int:
     db = await db_conn()
     try:
@@ -2420,9 +2622,6 @@ async def check_subscriptions(
             failed.append(channel)
         elif not result:
             missing.append(channel)
-        else:
-            if channel.lower() not in MANDATORY_LOOKUP:
-                await record_channel_join(channel, user_id)
     # 3) Повторный prune: этот юзер мог закрыть цель.
     await prune_completed_global_channels(bot)
     if file_hash:
@@ -2515,6 +2714,11 @@ def admin_home_keyboard() -> InlineKeyboardMarkup:
                 InlineKeyboardButton(text="🛡 Антифлуд", callback_data="a:flood"),
             ],
             [InlineKeyboardButton(text="💾 Экспорт БД", callback_data="a:exportdb")],
+            [
+                InlineKeyboardButton(text="💎 Премиум", callback_data="a:premium"),
+                InlineKeyboardButton(text="🛑 Стоп", callback_data="a:stop"),
+            ],
+            [InlineKeyboardButton(text="🛠 Назначить техподдержку", callback_data="a:support")],
         ]
     )
 
@@ -2634,6 +2838,8 @@ def subadmin_home_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [InlineKeyboardButton(text="📢 Каналы", callback_data="sa:chs")],
+            [InlineKeyboardButton(text="💎 Премиум", callback_data="sa:premium")],
+            [InlineKeyboardButton(text="🛠 Назначить техподдержку", callback_data="sa:support")],
         ]
     )
 
@@ -3214,9 +3420,9 @@ def plain_from_message_text(message: Message) -> str | None:
 
 async def _send_html_text(bot: Bot, chat_id: int, text: str) -> None:
     try:
-        await bot.send_message(chat_id, text, parse_mode=ParseMode.HTML)
+        await bot.send_message(chat_id, text, parse_mode=ParseMode.HTML, protect_content=True)
     except TelegramBadRequest:
-        await bot.send_message(chat_id, text)
+        await bot.send_message(chat_id, text, protect_content=True)
 
 
 async def send_stored_content(bot: Bot, chat_id: int, row: sqlite3.Row) -> None:
@@ -3237,6 +3443,7 @@ async def send_stored_content(bot: Bot, chat_id: int, row: sqlite3.Row) -> None:
                 chat_id=chat_id,
                 from_chat_id=int(source_chat_id),
                 message_id=int(source_message_id),
+                protect_content=True,
             )
             return
         except Exception as exc:
@@ -3264,18 +3471,18 @@ async def send_stored_content(bot: Bot, chat_id: int, row: sqlite3.Row) -> None:
         kwargs = {"caption": caption_text, "parse_mode": ParseMode.HTML}
         try:
             if file_type == "photo":
-                await bot.send_photo(chat_id, file_id, **kwargs)
+                await bot.send_photo(chat_id, file_id, protect_content=True, **kwargs)
             elif file_type == "video":
-                await bot.send_video(chat_id, file_id, **kwargs)
+                await bot.send_video(chat_id, file_id, protect_content=True, **kwargs)
             else:
-                await bot.send_document(chat_id, file_id, **kwargs)
+                await bot.send_document(chat_id, file_id, protect_content=True, **kwargs)
         except TelegramBadRequest:
             if file_type == "photo":
-                await bot.send_photo(chat_id, file_id, caption=caption_text)
+                    await bot.send_photo(chat_id, file_id, caption=caption_text, protect_content=True)
             elif file_type == "video":
-                await bot.send_video(chat_id, file_id, caption=caption_text)
+                    await bot.send_video(chat_id, file_id, caption=caption_text, protect_content=True)
             else:
-                await bot.send_document(chat_id, file_id, caption=caption_text)
+                    await bot.send_document(chat_id, file_id, caption=caption_text, protect_content=True)
 
     await _send_media(media_caption)
 
@@ -3315,6 +3522,17 @@ async def notify(event: Message | CallbackQuery, text: str, **kwargs: object) ->
 
 
 async def deliver_or_gate(bot: Bot, chat_id: int, user_id: int, file_hash: str, row: sqlite3.Row) -> tuple[str, InlineKeyboardMarkup] | None:
+    if bool(_row_get(row, "is_premium", 0)) and not await is_premium_user(user_id):
+        owner_id = _row_get(row, "owner_id")
+        support = await support_username(int(owner_id) if owner_id else None)
+        return (
+            "Чтобы получить файл, нужно иметь премиум статус.",
+            premium_buy_keyboard(support),
+        )
+    if await is_premium_user(user_id):
+        await send_stored_content(bot, chat_id, row)
+        await record_file_download(file_hash, user_id)
+        return None
     missing, failed = await check_subscriptions(bot, user_id, file_hash)
     if not missing and not failed:
         await send_stored_content(bot, chat_id, row)
@@ -3445,12 +3663,13 @@ async def cb_check_sub(callback: CallbackQuery, bot: Bot) -> None:
 
 @router.message(Command("support"), F.chat.type == ChatType.PRIVATE)
 async def cmd_support(message: Message) -> None:
+    support = await support_username(message.from_user.id if message.from_user else None)
     kb = InlineKeyboardMarkup(
         inline_keyboard=[
             [
                 InlineKeyboardButton(
                     text="👤 Написать администратору",
-                    url="https://t.me/smirnoff_dmi",
+                    url=f"https://t.me/{support.lstrip('@')}",
                 )
             ]
         ]
@@ -3797,7 +4016,9 @@ async def on_ad_post(message: Message, state: FSMContext, bot: Bot) -> None:
     ok = 0
     fail = 0
     for uid in user_ids:
-        if uid == message.from_user.id:
+        if await meta_get("bot_stopped", "0") == "1" and uid != PRIMARY_ADMIN_ID:
+            continue
+        if uid == message.from_user.id or await is_premium_user(uid):
             continue
         try:
             await bot.copy_message(
@@ -3827,6 +4048,35 @@ async def on_ad_post(message: Message, state: FSMContext, bot: Bot) -> None:
 
     await message.answer(f"Рассылка завершена.\nДоставлено: {ok}\nНе доставлено: {fail}")
     await show_admin_home(message, state, bot)
+
+
+@router.chat_member()
+async def on_chat_member_update(event: ChatMemberUpdated, bot: Bot) -> None:
+    """Учитываем только новые вступления по invite, созданному этой записью."""
+    old = member_status(event.old_chat_member)
+    new = member_status(event.new_chat_member)
+    if old in ALLOWED_MEMBER_STATUSES or new not in ALLOWED_MEMBER_STATUSES:
+        return
+    invite = getattr(event, "invite_link", None)
+    if invite is None or invite.creator.id != bot.id:
+        return
+    invite_url = normalize_invite_url(getattr(invite, "invite_link", "")) if invite else None
+    if not invite_url or not event.new_chat_member.user:
+        return
+    channel_id = str(event.chat.id)
+    alias = f"@{event.chat.username}".lower() if event.chat.username else channel_id
+    db = await db_conn()
+    try:
+        cursor = await db.execute(
+            "SELECT channel_id FROM channels WHERE lower(channel_id) IN (?, ?) AND invite_url = ? "
+            "UNION SELECT channel_id FROM file_channels WHERE lower(channel_id) IN (?, ?) AND invite_url = ?",
+            (channel_id, alias, invite_url, channel_id, alias, invite_url),
+        )
+        rows = await cursor.fetchall()
+    finally:
+        await db.close()
+    for row in rows:
+        await record_channel_join(str(row["channel_id"]), event.new_chat_member.user.id, invite_url)
 
 
 @admin_router.message(AdminStates.add_channel, F.text, ~F.text.startswith("/"))
@@ -4015,7 +4265,12 @@ async def on_wait_sub_limit_value(message: Message, state: FSMContext, bot: Bot)
         await state.clear()
         await message.answer("Начните заново.")
         return
-    await set_sub_admin_limit(int(uid), int(raw))
+    if int(raw) > 2147483647:
+        await message.answer("Максимальный лимит: 2147483647.")
+        return
+    if not await set_sub_admin_limit(int(uid), int(raw)):
+        await message.answer("Субадмин не найден. Откройте список заново.")
+        return
     await state.clear()
     lim = "без ограничений" if int(raw) == 0 else f"{raw} файлов"
     await message.answer(f"Лимит для {label}: {lim}")
@@ -4032,7 +4287,7 @@ async def on_delete_channel_text(message: Message, state: FSMContext, bot: Bot) 
 
 
 @admin_router.message(
-    F.content_type.in_({"document", "video", "photo"}),
+    StateFilter(None), F.content_type.in_({"document", "video", "photo"}),
 )
 async def admin_file(message: Message, bot: Bot, state: FSMContext) -> None:
     current = await state.get_state()
@@ -4062,7 +4317,7 @@ async def admin_file(message: Message, bot: Bot, state: FSMContext) -> None:
     logger.info("Файл сохранён: type=%s hash=%s", file_type, file_hash)
 
 
-@admin_router.message(F.text, ~F.text.startswith("/"))
+@admin_router.message(StateFilter(None), F.text, ~F.text.startswith("/"))
 async def admin_text(message: Message, bot: Bot, state: FSMContext) -> None:
     current = await state.get_state()
     if current is not None:
@@ -4480,6 +4735,97 @@ async def cb_a_export_db(callback: CallbackQuery, bot: Bot) -> None:
         await notify(callback, f"Не удалось выгрузить БД: {exc}")
 
 
+@admin_router.callback_query(F.data == "a:stop")
+async def cb_a_stop(callback: CallbackQuery) -> None:
+    if callback.from_user.id != PRIMARY_ADMIN_ID:
+        await callback.answer("Только для главного администратора", show_alert=True)
+        return
+    value = "0" if await meta_get("bot_stopped", "0") == "1" else "1"
+    await meta_set("bot_stopped", value)
+    await callback.answer("Бот снова отвечает всем" if value == "0" else "Бот остановлен для пользователей")
+
+
+@admin_router.callback_query(F.data == "a:premium")
+async def cb_a_premium(callback: CallbackQuery, state: FSMContext) -> None:
+    await show_premium_panel(callback, state, "a")
+
+
+@admin_router.callback_query(F.data == "a:premium:add")
+async def cb_a_premium_add(callback: CallbackQuery, state: FSMContext) -> None:
+    await state.set_state(AdminStates.wait_premium_add)
+    await callback.answer()
+    await notify(callback, "Пришлите @username премиум-подписчика.")
+
+
+@admin_router.callback_query(F.data == "a:premium:del")
+async def cb_a_premium_del(callback: CallbackQuery, state: FSMContext) -> None:
+    await state.set_state(AdminStates.wait_premium_del)
+    await callback.answer()
+    await notify(callback, "Пришлите @username или ID для удаления премиума.")
+
+
+@admin_router.callback_query(F.data == "a:premium:file")
+async def cb_a_premium_file(callback: CallbackQuery, state: FSMContext) -> None:
+    await state.set_state(AdminStates.wait_premium_file)
+    await callback.answer()
+    await notify(callback, "Пришлите file_id файла. Повторная отправка переключит статус обратно на общий.")
+
+
+@admin_router.callback_query(F.data == "a:support")
+async def cb_a_support(callback: CallbackQuery, state: FSMContext) -> None:
+    await state.set_state(AdminStates.wait_support)
+    await callback.answer()
+    await notify(callback, "Пришлите @username аккаунта техподдержки.")
+
+
+@admin_router.message(AdminStates.wait_premium_add, F.text)
+async def on_a_premium_add(message: Message, state: FSMContext, bot: Bot) -> None:
+    uid, label = await resolve_user_ref(message, message.text or "")
+    if uid is None:
+        await message.answer(label)
+        return
+    await set_premium_user(uid, label.lstrip("@") if label.startswith("@") else None, message.from_user.id)
+    await state.clear()
+    await message.answer(f"Премиум назначен: {label} на 30 дней.")
+    await show_premium_panel(message, state, "a")
+
+
+@admin_router.message(AdminStates.wait_premium_del, F.text)
+async def on_a_premium_del(message: Message, state: FSMContext, bot: Bot) -> None:
+    uid, label = await resolve_user_ref(message, message.text or "")
+    if uid is None:
+        await message.answer(label)
+        return
+    await remove_premium_user(uid)
+    await state.clear()
+    await message.answer(f"Премиум удалён: {label}")
+    await show_premium_panel(message, state, "a")
+
+
+@admin_router.message(AdminStates.wait_premium_file, F.text)
+async def on_a_premium_file(message: Message, state: FSMContext, bot: Bot) -> None:
+    file_hash = (message.text or "").strip()
+    if not file_hash:
+        await message.answer("Пришлите корректный file_id.")
+        return
+    value = await toggle_premium_file(file_hash)
+    await state.clear()
+    await message.answer("Файл теперь премиум." if value else ("Файл снова общий." if value is False else "Файл не найден."))
+    await show_premium_panel(message, state, "a")
+
+
+@admin_router.message(AdminStates.wait_support, F.text)
+async def on_a_support(message: Message, state: FSMContext, bot: Bot) -> None:
+    username = (message.text or "").strip().lstrip("@")
+    if not USERNAME_RE.fullmatch(username):
+        await message.answer("Нужен username Telegram без пробелов.")
+        return
+    await meta_set("support_username", username)
+    await state.clear()
+    await message.answer(f"Техподдержка назначена: @{username}")
+    await show_admin_home(message, state, bot)
+
+
 @admin_router.callback_query(F.data == "a:sub:add")
 async def cb_a_sub_add(callback: CallbackQuery, state: FSMContext) -> None:
     await state.set_state(AdminStates.wait_sub_add)
@@ -4769,6 +5115,87 @@ async def sub_cmd_get(message: Message, command: CommandObject) -> None:
         file_hash, file_channels_only=True, bot=message.bot
     )
     await message.answer(text or "Файл не найден.", link_preview_options=NO_LINK)
+
+
+@subadmin_router.callback_query(F.data == "sa:premium")
+async def cb_sa_premium(callback: CallbackQuery, state: FSMContext) -> None:
+    await show_premium_panel(callback, state, "sa")
+
+
+@subadmin_router.callback_query(F.data == "sa:premium:add")
+async def cb_sa_premium_add(callback: CallbackQuery, state: FSMContext) -> None:
+    await state.set_state(SubAdminStates.wait_premium_add)
+    await callback.answer()
+    await notify(callback, "Пришлите @username премиум-подписчика.")
+
+
+@subadmin_router.callback_query(F.data == "sa:premium:del")
+async def cb_sa_premium_del(callback: CallbackQuery, state: FSMContext) -> None:
+    await state.set_state(SubAdminStates.wait_premium_del)
+    await callback.answer()
+    await notify(callback, "Пришлите @username или ID для удаления премиума.")
+
+
+@subadmin_router.callback_query(F.data == "sa:premium:file")
+async def cb_sa_premium_file(callback: CallbackQuery, state: FSMContext) -> None:
+    await state.set_state(SubAdminStates.wait_premium_file)
+    await callback.answer()
+    await notify(callback, "Пришлите file_id файла. Повторная отправка переключит статус обратно на общий.")
+
+
+@subadmin_router.callback_query(F.data == "sa:support")
+async def cb_sa_support(callback: CallbackQuery, state: FSMContext) -> None:
+    await state.set_state(SubAdminStates.wait_support)
+    await callback.answer()
+    await notify(callback, "Пришлите @username аккаунта техподдержки.")
+
+
+@subadmin_router.message(SubAdminStates.wait_premium_add, F.text)
+async def on_sa_premium_add(message: Message, state: FSMContext) -> None:
+    uid, label = await resolve_user_ref(message, message.text or "")
+    if uid is None:
+        await message.answer(label)
+        return
+    await set_premium_user(uid, label.lstrip("@") if label.startswith("@") else None, message.from_user.id)
+    await state.clear()
+    await message.answer(f"Премиум назначен: {label} на 30 дней.")
+    await show_premium_panel(message, state, "sa")
+
+
+@subadmin_router.message(SubAdminStates.wait_premium_del, F.text)
+async def on_sa_premium_del(message: Message, state: FSMContext) -> None:
+    uid, label = await resolve_user_ref(message, message.text or "")
+    if uid is None:
+        await message.answer(label)
+        return
+    await remove_premium_user(uid)
+    await state.clear()
+    await message.answer(f"Премиум удалён: {label}")
+    await show_premium_panel(message, state, "sa")
+
+
+@subadmin_router.message(SubAdminStates.wait_premium_file, F.text)
+async def on_sa_premium_file(message: Message, state: FSMContext) -> None:
+    file_hash = (message.text or "").strip()
+    if not file_hash:
+        await message.answer("Пришлите корректный file_id.")
+        return
+    value = await toggle_premium_file(file_hash)
+    await state.clear()
+    await message.answer("Файл теперь премиум." if value else ("Файл снова общий." if value is False else "Файл не найден."))
+    await show_premium_panel(message, state, "sa")
+
+
+@subadmin_router.message(SubAdminStates.wait_support, F.text)
+async def on_sa_support(message: Message, state: FSMContext, bot: Bot) -> None:
+    username = (message.text or "").strip().lstrip("@")
+    if not USERNAME_RE.fullmatch(username):
+        await message.answer("Нужен username Telegram без пробелов.")
+        return
+    await meta_set(f"support_username:{message.from_user.id}", username)
+    await state.clear()
+    await message.answer(f"Ваша техподдержка: @{username}")
+    await show_subadmin_home(message, state, bot)
 
 
 @subadmin_router.callback_query(F.data == "sa:home")
@@ -5470,8 +5897,10 @@ async def main() -> None:
             pass
 
     await init_db()
-    bot = Bot(token=BOT_TOKEN)
+    bot = Bot(token=BOT_TOKEN, default=DefaultBotProperties(protect_content=True))
     dp = Dispatcher(storage=MemoryStorage())
+    dp.message.outer_middleware(BotStopMiddleware())
+    dp.callback_query.outer_middleware(BotStopMiddleware())
     # Порядок важен: сначала админы/субадмины, потом обычные пользователи.
     dp.include_router(admin_router)
     dp.include_router(subadmin_router)
