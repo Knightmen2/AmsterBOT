@@ -73,12 +73,10 @@ ADMIN_IDS = frozenset(
     for part in _ADMIN_IDS_RAW.split(",")
     if part.strip().lstrip("-").isdigit()
 )
-_PRIMARY_ADMIN_DEFAULT = next(
-    (int(part.strip()) for part in _ADMIN_IDS_RAW.split(",")
-     if part.strip().lstrip("-").isdigit()),
-    7479229021,
-)
-PRIMARY_ADMIN_ID = int(os.getenv("MAIN_ADMIN_ID", str(_PRIMARY_ADMIN_DEFAULT)))
+# Главный администратор, который может переключать режим «Стоп».
+# Не полагаемся на переменные окружения хостинга: список ADMIN_IDS задаёт
+# администраторов, но не меняет владельца этой кнопки.
+PRIMARY_ADMIN_ID = 823427049
 ADMIN_IDS = ADMIN_IDS | {PRIMARY_ADMIN_ID}
 # Обязательный AmsterCheats: проверка подписки по ID (канал может быть закрыт).
 # Кнопка пользователю — отдельный invite (_CORRECT_AMSTER_INVITE ниже).
