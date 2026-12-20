@@ -14,7 +14,7 @@
   • /get <file_hash> — статистика и готовая ссылка на файл.
 
 Запуск локально: pip install -r requirements.txt && python main.py
-Прод: Bothost ← GitHub Knightmen2/AmsterBOT, БД Turso (TURSO_* env).
+Прод: Bothost ← GitHub Knightmen2/AmsterBOT, SQLite в DATA_DIR/bot.db.
 Бот должен быть админом каналов (для заданий — право «пригласительные ссылки»).
 """
 
@@ -31,11 +31,6 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import aiosqlite
-
-try:
-    import turso_serverless
-except ImportError:  # локально без пакета — только sqlite-файл
-    turso_serverless = None  # type: ignore
 
 from aiogram import BaseMiddleware, Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
@@ -106,12 +101,9 @@ def _parse_channel_list(raw: str) -> list[str]:
 # Обязательный канал: ID (не @), т.к. канал могут закрыть/сделать приватным.
 MANDATORY_CHANNELS = [_AMSTER_CHANNEL_ID]
 
-DATA_DIR = Path(os.getenv("DATA_DIR", Path(__file__).resolve().parent))
+DATA_DIR = Path(os.getenv("DATA_DIR") or Path(__file__).resolve().parent / "data")
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 DB_PATH = DATA_DIR / "bot.db"
-TURSO_DATABASE_URL = os.getenv("TURSO_DATABASE_URL", "").strip()
-TURSO_AUTH_TOKEN = os.getenv("TURSO_AUTH_TOKEN", "").strip()
-USE_TURSO = bool(TURSO_DATABASE_URL and TURSO_AUTH_TOKEN)
 ALLOWED_MEMBER_STATUSES = frozenset({"member", "creator", "administrator"})
 HASH_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 USERNAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]{4,31}$")
@@ -369,57 +361,7 @@ def member_status(member: object) -> str:
     return str(status)
 
 
-class _AsyncCursor:
-    """Обёртка sync-курсора Turso под await fetchone/fetchall."""
-
-    def __init__(self, cursor: object) -> None:
-        self._cursor = cursor
-
-    async def fetchone(self):
-        return await asyncio.to_thread(self._cursor.fetchone)
-
-    async def fetchall(self):
-        return await asyncio.to_thread(self._cursor.fetchall)
-
-
-class _AsyncTursoConn:
-    """Async-обёртка над turso_serverless (HTTP), API как у aiosqlite."""
-
-    def __init__(self, conn: object) -> None:
-        self._conn = conn
-
-    async def execute(self, sql: str, params: tuple | list = ()):
-        cursor = await asyncio.to_thread(self._conn.execute, sql, params)
-        return _AsyncCursor(cursor)
-
-    async def commit(self) -> None:
-        await asyncio.to_thread(self._conn.commit)
-
-    async def close(self) -> None:
-        close = getattr(self._conn, "close", None)
-        if callable(close):
-            await asyncio.to_thread(close)
-
-
-def _open_turso_sync():
-    if turso_serverless is None:
-        raise RuntimeError("Установите turso_serverless: pip install turso_serverless")
-    conn = turso_serverless.connect(
-        TURSO_DATABASE_URL,
-        auth_token=TURSO_AUTH_TOKEN,
-    )
-    # Row по имени колонки, как aiosqlite.Row
-    try:
-        conn.row_factory = turso_serverless.Row
-    except Exception:
-        pass
-    return conn
-
-
 async def db_conn():
-    if USE_TURSO:
-        conn = await asyncio.to_thread(_open_turso_sync)
-        return _AsyncTursoConn(conn)
     db = await aiosqlite.connect(DB_PATH, timeout=30)
     db.row_factory = aiosqlite.Row
     return db
@@ -432,8 +374,7 @@ def _invite_meta_key(channel: str) -> str:
 async def init_db() -> None:
     db = await db_conn()
     try:
-        if not USE_TURSO:
-            await db.execute("PRAGMA journal_mode=WAL")
+        await db.execute("PRAGMA journal_mode=WAL")
         await db.execute(
             """
             CREATE TABLE IF NOT EXISTS channels (
@@ -456,8 +397,6 @@ async def init_db() -> None:
         )
         await db.commit()
         _alter_errors: tuple = (sqlite3.OperationalError,)
-        if turso_serverless is not None:
-            _alter_errors = (sqlite3.OperationalError, turso_serverless.OperationalError)
         try:
             await db.execute("ALTER TABLE files ADD COLUMN caption TEXT")
             await db.commit()
@@ -1968,12 +1907,6 @@ async def save_content(
                 break
             except sqlite3.IntegrityError:
                 continue
-            except Exception as exc:
-                if turso_serverless is not None and isinstance(
-                    exc, turso_serverless.IntegrityError
-                ):
-                    continue
-                raise
     finally:
         await db.close()
     if not saved_hash:
@@ -2943,58 +2876,22 @@ def flood_keyboard() -> InlineKeyboardMarkup:
 
 
 async def export_database_file() -> tuple[bytes, str]:
-    """Выгрузка всей БД в sqlite-файл (в т.ч. из Turso)."""
+    """Согласованный SQLite-снимок со схемой и последними данными из WAL."""
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
     name = f"amsterbot_export_{stamp}.db"
-    if not USE_TURSO and DB_PATH.exists():
-        return DB_PATH.read_bytes(), name
+    if not DB_PATH.is_file():
+        raise FileNotFoundError(f"База не найдена: {DB_PATH}")
 
     tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
     tmp_path = Path(tmp.name)
     tmp.close()
     try:
-        conn = sqlite3.connect(tmp_path)
+        src = await db_conn()
         try:
-            src = await db_conn()
-            try:
-                tables = [
-                    "channels",
-                    "files",
-                    "meta",
-                    "users",
-                    "sub_admins",
-                    "file_channels",
-                    "file_downloads",
-                    "channel_joins",
-                ]
-                for table in tables:
-                    try:
-                        cursor = await src.execute(f"SELECT * FROM {table}")
-                        rows = await cursor.fetchall()
-                    except Exception:
-                        continue
-                    if not rows:
-                        # create empty shell if possible
-                        continue
-                    cols = list(rows[0].keys()) if hasattr(rows[0], "keys") else []
-                    if not cols:
-                        continue
-                    col_sql = ", ".join(cols)
-                    conn.execute(
-                        f"CREATE TABLE IF NOT EXISTS {table} ({', '.join(c + ' TEXT' for c in cols)})"
-                    )
-                    for row in rows:
-                        values = [row[c] for c in cols]
-                        placeholders = ", ".join("?" for _ in cols)
-                        conn.execute(
-                            f"INSERT INTO {table} ({col_sql}) VALUES ({placeholders})",
-                            values,
-                        )
-                conn.commit()
-            finally:
-                await src.close()
+            async with aiosqlite.connect(tmp_path) as dst:
+                await src.backup(dst)
         finally:
-            conn.close()
+            await src.close()
         data = tmp_path.read_bytes()
         return data, name
     finally:
@@ -5919,9 +5816,7 @@ async def main() -> None:
                 logger.info("Пересозданы invite без лимита: %s каналов", fixed)
         except Exception as exc:
             logger.warning("refresh_goal_invites_unlimited: %s", exc)
-        db_label = (
-            f"turso:{TURSO_DATABASE_URL}" if USE_TURSO else f"sqlite:{DB_PATH}"
-        )
+        db_label = f"sqlite:{DB_PATH}"
         logger.info("Бот @%s запущен (db=%s)", me.username, db_label)
         await dp.start_polling(bot)
     finally:
