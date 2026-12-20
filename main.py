@@ -5786,6 +5786,35 @@ async def keep_health_server() -> None:
         await server.serve_forever()
 
 
+def prepare_database() -> None:
+    """Install the bundled snapshot only when the working database is absent."""
+    from contextlib import closing
+    seed = Path(__file__).resolve().parent / "database_seed" / "bot.db"
+    if not DB_PATH.exists():
+        if not seed.is_file():
+            raise RuntimeError(f"Нет рабочей базы {DB_PATH} и начальной копии {seed}")
+        import shutil
+        # Exclusive creation prevents accidentally replacing an existing database.
+        with seed.open("rb") as source, DB_PATH.open("xb") as target:
+            shutil.copyfileobj(source, target)
+        logger.info("Установлена начальная копия базы: %s", DB_PATH.resolve())
+    with closing(sqlite3.connect(DB_PATH.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+        if db.execute("PRAGMA quick_check").fetchone()[0] != "ok":
+            raise RuntimeError(f"Повреждена рабочая база: {DB_PATH.resolve()}")
+        try:
+            users = db.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+            files = db.execute("SELECT COUNT(*) FROM files").fetchone()[0]
+        except sqlite3.DatabaseError as exc:
+            raise RuntimeError(f"Неверная структура базы: {DB_PATH.resolve()}") from exc
+        logger.info("Рабочая SQLite: %s; пользователей=%s; файлов=%s",
+                    DB_PATH.resolve(), users, files)
+        if users == 0:
+            raise RuntimeError(
+                f"Рабочая база {DB_PATH.resolve()} не содержит пользователей. "
+                "Она не заменена автоматически: сохраните её копию и восстановите database_seed/bot.db."
+            )
+
+
 async def main() -> None:
     if not BOT_TOKEN:
         raise RuntimeError("Задайте BOT_TOKEN в переменных окружения")
@@ -5797,6 +5826,7 @@ async def main() -> None:
         except Exception:
             pass
 
+    await asyncio.to_thread(prepare_database)
     await init_db()
     bot = Bot(token=BOT_TOKEN, default=DefaultBotProperties(protect_content=True))
     dp = Dispatcher(storage=MemoryStorage())
