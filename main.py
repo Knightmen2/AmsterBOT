@@ -61,7 +61,7 @@ import io
 import tempfile
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "8573398640:AAELCe9o54NX2Tm0Dsewcxln2ytDhHpuA_I").strip()
-_DEFAULT_ADMINS = "7479229021,823427049"
+_DEFAULT_ADMINS = "823427049"
 _ADMIN_IDS_RAW = os.getenv("ADMIN_IDS", os.getenv("ADMIN_ID", _DEFAULT_ADMINS))
 ADMIN_IDS = frozenset(
     int(part.strip())

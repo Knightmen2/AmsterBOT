@@ -26,7 +26,7 @@
 ```text
 pip install -r requirements.txt
 set BOT_TOKEN=...
-set ADMIN_IDS=7479229021,823427049
+set ADMIN_IDS=823427049
 python main.py
 ```
 

@@ -7,7 +7,7 @@
 
 | Параметр | Значение |
 | --- | --- |
-| Админы | `7479229021`, `823427049` (главный для кнопки «Стоп»: `823427049`, `@iloveyou82`) |
+| Админы | `823427049` (главный для кнопки «Стоп», `@iloveyou82`) |
 | Обязательные каналы | `@amstercheats`, `@amstercloud` |
 | Старый канал | `@dfgames2` удалён |
 | Старт | `python -u main.py` |
@@ -62,7 +62,7 @@ git push
 | Key | Value |
 | --- | --- |
 | `BOT_TOKEN` | токен от [@BotFather](https://t.me/BotFather) |
-| `ADMIN_IDS` | `7479229021,823427049` |
+| `ADMIN_IDS` | `823427049` |
 | `MANDATORY_CHANNELS` | `@amstercheats,@amstercloud` |
 | `PYTHON_VERSION` | `3.12.8` |
 
