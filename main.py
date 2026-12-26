@@ -537,6 +537,14 @@ async def init_db() -> None:
         await db.execute(
             "CREATE TABLE IF NOT EXISTS premium_files (file_id TEXT PRIMARY KEY)"
         )
+        cursor = await db.execute("PRAGMA table_info(premium_users)")
+        if "owner_id" not in {r["name"] for r in await cursor.fetchall()}:
+            await db.execute("CREATE TABLE premium_users_scoped (user_id INTEGER NOT NULL, owner_id INTEGER NOT NULL, username TEXT, expires_at TEXT NOT NULL, added_by INTEGER, PRIMARY KEY(owner_id, user_id))")
+            await db.execute("INSERT INTO premium_users_scoped SELECT user_id, COALESCE(added_by, ?), username, expires_at, added_by FROM premium_users", (PRIMARY_ADMIN_ID,))
+            await db.execute("DROP TABLE premium_users")
+            await db.execute("ALTER TABLE premium_users_scoped RENAME TO premium_users")
+        await db.execute("CREATE INDEX IF NOT EXISTS idx_users_first_seen ON users(first_seen)")
+        await db.execute("CREATE INDEX IF NOT EXISTS idx_joins_invite ON channel_joins(lower(channel_id), invite_url) WHERE join_source = 'invite'")
         await db.commit()
         # Одноразовая очистка тестовых загрузок админов (wipe_files_v1).
         cursor = await db.execute(
@@ -1021,8 +1029,14 @@ async def meta_set(key: str, value: str) -> None:
 
 async def get_flood_settings() -> dict[str, int]:
     out: dict[str, int] = {}
+    db = await db_conn()
+    try:
+        cursor = await db.execute("SELECT key, value FROM meta WHERE key IN (" + ",".join("?" for _ in _FLOOD_DEFAULTS) + ")", tuple(_FLOOD_DEFAULTS))
+        settings = {row["key"]: row["value"] for row in await cursor.fetchall()}
+    finally:
+        await db.close()
     for key, default in _FLOOD_DEFAULTS.items():
-        raw = await meta_get(key, default)
+        raw = settings.get(key, default)
         try:
             out[key] = int(str(raw).strip())
         except (TypeError, ValueError):
@@ -2222,26 +2236,11 @@ async def touch_user(user: User | None) -> None:
     username = (user.username or "").strip() or None
     db = await db_conn()
     try:
-        cursor = await db.execute(
-            "SELECT user_id FROM users WHERE user_id = ?",
-            (user.id,),
+        await db.execute(
+            "INSERT INTO users (user_id, username, first_seen, last_seen) VALUES (?, ?, ?, ?) "
+            "ON CONFLICT(user_id) DO UPDATE SET username=excluded.username, last_seen=excluded.last_seen",
+            (user.id, username, now, now),
         )
-        exists = await cursor.fetchone()
-        if exists is None:
-            await db.execute(
-                """
-                INSERT INTO users (user_id, username, first_seen, last_seen)
-                VALUES (?, ?, ?, ?)
-                """,
-                (user.id, username, now, now),
-            )
-        else:
-            await db.execute(
-                """
-                UPDATE users SET username = ?, last_seen = ? WHERE user_id = ?
-                """,
-                (username, now, user.id),
-            )
         await db.commit()
     finally:
         await db.close()
@@ -2311,13 +2310,12 @@ async def purge_expired_premium() -> None:
         await db.close()
 
 
-async def is_premium_user(user_id: int) -> bool:
-    await purge_expired_premium()
+async def is_premium_user(user_id: int, owner_id: int) -> bool:
     db = await db_conn()
     try:
         cursor = await db.execute(
-            "SELECT 1 FROM premium_users WHERE user_id = ? AND expires_at > ?",
-            (user_id, datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")),
+            "SELECT 1 FROM premium_users WHERE user_id = ? AND owner_id = ? AND expires_at > ?",
+            (user_id, owner_id, datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")),
         )
         return await cursor.fetchone() is not None
     finally:
@@ -2336,12 +2334,12 @@ async def is_premium_file(file_hash: str) -> bool:
         await db.close()
 
 
-async def premium_users_list() -> list[sqlite3.Row]:
-    await purge_expired_premium()
+async def premium_users_list(owner_id: int) -> list[sqlite3.Row]:
     db = await db_conn()
     try:
         cursor = await db.execute(
-            "SELECT user_id, username, expires_at FROM premium_users ORDER BY expires_at"
+            "SELECT user_id, username, expires_at FROM premium_users WHERE owner_id = ? AND expires_at > ? ORDER BY expires_at",
+            (owner_id, datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")),
         )
         return await cursor.fetchall()
     finally:
@@ -2353,31 +2351,31 @@ async def set_premium_user(user_id: int, username: str | None, added_by: int) ->
     db = await db_conn()
     try:
         await db.execute(
-            "INSERT INTO premium_users (user_id, username, expires_at, added_by) VALUES (?, ?, ?, ?) "
-            "ON CONFLICT(user_id) DO UPDATE SET username=excluded.username, expires_at=excluded.expires_at, added_by=excluded.added_by",
-            (user_id, username, expires.strftime("%Y-%m-%dT%H:%M:%SZ"), added_by),
+            "INSERT INTO premium_users (user_id, username, expires_at, added_by, owner_id) VALUES (?, ?, ?, ?, ?) "
+            "ON CONFLICT(owner_id, user_id) DO UPDATE SET username=excluded.username, expires_at=excluded.expires_at, added_by=excluded.added_by",
+            (user_id, username, expires.strftime("%Y-%m-%dT%H:%M:%SZ"), added_by, added_by),
         )
         await db.commit()
     finally:
         await db.close()
 
 
-async def remove_premium_user(user_id: int) -> bool:
+async def remove_premium_user(user_id: int, owner_id: int) -> bool:
     db = await db_conn()
     try:
-        cursor = await db.execute("DELETE FROM premium_users WHERE user_id = ?", (user_id,))
+        cursor = await db.execute("DELETE FROM premium_users WHERE user_id = ? AND owner_id = ?", (user_id, owner_id))
         await db.commit()
         return bool(cursor.rowcount)
     finally:
         await db.close()
 
 
-async def toggle_premium_file(file_hash: str) -> bool | None:
+async def toggle_premium_file(file_hash: str, owner_id: int) -> bool | None:
     db = await db_conn()
     try:
         cursor = await db.execute(
-            "SELECT file_hash FROM files WHERE file_hash = ? OR file_id = ? LIMIT 1",
-            (file_hash, file_hash),
+            "SELECT file_hash FROM files WHERE (file_hash = ? OR file_id = ?) AND COALESCE(owner_id, ?) = ? LIMIT 1",
+            (file_hash, file_hash, PRIMARY_ADMIN_ID, owner_id),
         )
         file_row = await cursor.fetchone()
         if file_row is None:
@@ -2406,8 +2404,8 @@ async def support_username(user_id: int | None = None) -> str:
     return (await meta_get("support_username")) or "smirnoff_dmi"
 
 
-async def premium_panel_text() -> str:
-    rows = await premium_users_list()
+async def premium_panel_text(owner_id: int) -> str:
+    rows = await premium_users_list(owner_id)
     if not rows:
         return "💎 Премиум-подписчики: список пуст."
     now = datetime.now(timezone.utc)
@@ -2430,7 +2428,7 @@ def premium_keyboard(prefix: str) -> InlineKeyboardMarkup:
 
 
 async def show_premium_panel(event: Message | CallbackQuery, state: FSMContext, prefix: str) -> None:
-    text = await premium_panel_text()
+    text = await premium_panel_text(event.from_user.id)
     kb = premium_keyboard(prefix)
     if isinstance(event, CallbackQuery):
         await event.answer()
@@ -3327,6 +3325,7 @@ async def _send_html_text(bot: Bot, chat_id: int, text: str) -> None:
 
 
 async def send_stored_content(bot: Bot, chat_id: int, row: sqlite3.Row) -> None:
+    keyboard = premium_buy_keyboard(await support_username(int(_row_get(row, "owner_id") or PRIMARY_ADMIN_ID)))
     file_type = (row["file_type"] or "document").strip()
     caption = row_caption(row)
     file_id = (row["file_id"] or "").strip()
@@ -3344,6 +3343,7 @@ async def send_stored_content(bot: Bot, chat_id: int, row: sqlite3.Row) -> None:
                 chat_id=chat_id,
                 from_chat_id=int(source_chat_id),
                 message_id=int(source_message_id),
+                reply_markup=keyboard,
                 protect_content=True,
             )
             return
@@ -3369,7 +3369,7 @@ async def send_stored_content(bot: Bot, chat_id: int, row: sqlite3.Row) -> None:
     overflow = caption if caption and len(caption) > 1024 else None
 
     async def _send_media(caption_text: str | None) -> None:
-        kwargs = {"caption": caption_text, "parse_mode": ParseMode.HTML}
+        kwargs = {"caption": caption_text, "parse_mode": ParseMode.HTML, "reply_markup": keyboard}
         try:
             if file_type == "photo":
                 await bot.send_photo(chat_id, file_id, protect_content=True, **kwargs)
@@ -3379,11 +3379,11 @@ async def send_stored_content(bot: Bot, chat_id: int, row: sqlite3.Row) -> None:
                 await bot.send_document(chat_id, file_id, protect_content=True, **kwargs)
         except TelegramBadRequest:
             if file_type == "photo":
-                    await bot.send_photo(chat_id, file_id, caption=caption_text, protect_content=True)
+                    await bot.send_photo(chat_id, file_id, caption=caption_text, protect_content=True, reply_markup=keyboard)
             elif file_type == "video":
-                    await bot.send_video(chat_id, file_id, caption=caption_text, protect_content=True)
+                    await bot.send_video(chat_id, file_id, caption=caption_text, protect_content=True, reply_markup=keyboard)
             else:
-                    await bot.send_document(chat_id, file_id, caption=caption_text, protect_content=True)
+                    await bot.send_document(chat_id, file_id, caption=caption_text, protect_content=True, reply_markup=keyboard)
 
     await _send_media(media_caption)
 
@@ -3423,14 +3423,15 @@ async def notify(event: Message | CallbackQuery, text: str, **kwargs: object) ->
 
 
 async def deliver_or_gate(bot: Bot, chat_id: int, user_id: int, file_hash: str, row: sqlite3.Row) -> tuple[str, InlineKeyboardMarkup] | None:
-    if bool(_row_get(row, "is_premium", 0)) and not await is_premium_user(user_id):
+    premium = await is_premium_user(user_id, int(_row_get(row, "owner_id") or PRIMARY_ADMIN_ID))
+    if bool(_row_get(row, "is_premium", 0)) and not premium:
         owner_id = _row_get(row, "owner_id")
         support = await support_username(int(owner_id) if owner_id else None)
         return (
             "Чтобы получить файл, нужно иметь премиум статус.",
             premium_buy_keyboard(support),
         )
-    if await is_premium_user(user_id):
+    if premium:
         await send_stored_content(bot, chat_id, row)
         await record_file_download(file_hash, user_id)
         return None
@@ -3475,7 +3476,8 @@ async def cmd_start(message: Message, command: CommandObject, state: FSMContext,
             "🙏 Благодарим за использование @amstercheats.\n\n"
             "📥 Чтобы скачать файл, перейдите по ссылке бота с публикацией файла.\n\n"
             f"👥 Ботом воспользовались: {users_n}\n"
-            f"📁 Выложено файлов: {files_n}",
+            f"📁 Выложено файлов: {files_n}\n\n💎 Купить премиум подписку — по кнопке ниже.",
+            reply_markup=premium_buy_keyboard(await support_username()),
             link_preview_options=NO_LINK,
         )
         return
@@ -3518,8 +3520,13 @@ async def cb_check_sub(callback: CallbackQuery, bot: Bot) -> None:
         return
 
     await touch_user(callback.from_user)
+    premium = await is_premium_user(callback.from_user.id, int(_row_get(row, "owner_id") or PRIMARY_ADMIN_ID))
+    if bool(_row_get(row, "is_premium", 0)) and not premium:
+        await callback.answer("Для этого файла нужна премиум подписка", show_alert=True)
+        await bot.send_message(callback.from_user.id, "Купить премиум подписку:", reply_markup=premium_buy_keyboard(await support_username(int(_row_get(row, "owner_id") or PRIMARY_ADMIN_ID))))
+        return
     try:
-        missing, failed = await check_subscriptions(bot, callback.from_user.id, file_hash)
+        missing, failed = ([], []) if premium else await check_subscriptions(bot, callback.from_user.id, file_hash)
     except Exception as exc:
         logger.warning("Ошибка проверки подписки (%s).", exc)
         await callback.answer("Ошибка проверки. Попробуйте ещё раз.", show_alert=True)
@@ -3578,8 +3585,7 @@ async def cmd_support(message: Message) -> None:
     await message.answer(
         "🆘 Поддержка\n\n"
         "Если у вас возникли ошибки или есть вопросы — обратитесь к администратору.\n\n"
-        "🔓 Чтобы качать файлы с бота без подписок, нужно приобрести доступ "
-        "в приватный канал — напишите администратору.",
+        "💎 Чтобы купить премиум подписку и получать файлы без обязательных подписок, напишите администратору.",
         reply_markup=kb,
         link_preview_options=NO_LINK,
     )
@@ -3916,10 +3922,16 @@ async def on_ad_post(message: Message, state: FSMContext, bot: Bot) -> None:
     await message.answer(f"Рассылка началась ({len(user_ids)} получателей)…")
     ok = 0
     fail = 0
+    premium_ids = {row["user_id"] for row in await premium_users_list(message.from_user.id)}
+    stopped = False
+    stop_checked_at = float("-inf")
     for uid in user_ids:
-        if await meta_get("bot_stopped", "0") == "1" and uid != PRIMARY_ADMIN_ID:
+        if monotonic() - stop_checked_at >= 1:
+            stopped = await meta_get("bot_stopped", "0") == "1"
+            stop_checked_at = monotonic()
+        if stopped and uid != PRIMARY_ADMIN_ID:
             continue
-        if uid == message.from_user.id or await is_premium_user(uid):
+        if uid == message.from_user.id or uid in premium_ids:
             continue
         try:
             await bot.copy_message(
@@ -4697,7 +4709,7 @@ async def on_a_premium_del(message: Message, state: FSMContext, bot: Bot) -> Non
     if uid is None:
         await message.answer(label)
         return
-    await remove_premium_user(uid)
+    await remove_premium_user(uid, message.from_user.id)
     await state.clear()
     await message.answer(f"Премиум удалён: {label}")
     await show_premium_panel(message, state, "a")
@@ -4709,7 +4721,7 @@ async def on_a_premium_file(message: Message, state: FSMContext, bot: Bot) -> No
     if not file_hash:
         await message.answer("Пришлите корректный file_id.")
         return
-    value = await toggle_premium_file(file_hash)
+    value = await toggle_premium_file(file_hash, message.from_user.id)
     await state.clear()
     await message.answer("Файл теперь премиум." if value else ("Файл снова общий." if value is False else "Файл не найден."))
     await show_premium_panel(message, state, "a")
@@ -5069,7 +5081,7 @@ async def on_sa_premium_del(message: Message, state: FSMContext) -> None:
     if uid is None:
         await message.answer(label)
         return
-    await remove_premium_user(uid)
+    await remove_premium_user(uid, message.from_user.id)
     await state.clear()
     await message.answer(f"Премиум удалён: {label}")
     await show_premium_panel(message, state, "sa")
@@ -5081,7 +5093,7 @@ async def on_sa_premium_file(message: Message, state: FSMContext) -> None:
     if not file_hash:
         await message.answer("Пришлите корректный file_id.")
         return
-    value = await toggle_premium_file(file_hash)
+    value = await toggle_premium_file(file_hash, message.from_user.id)
     await state.clear()
     await message.answer("Файл теперь премиум." if value else ("Файл снова общий." if value is False else "Файл не найден."))
     await show_premium_panel(message, state, "sa")
